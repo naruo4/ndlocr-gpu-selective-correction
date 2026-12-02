@@ -1,0 +1,72 @@
+diff --git a/src/ocr.py b/src/ocr.py
+index f04e04c6313ab56b149514c95d4f3064b2f35f7b..f317bde529e9aaf25f4f63e106603e0b3b89b615 100644
+--- a/src/ocr.py
++++ b/src/ocr.py
+@@ -666,7 +666,7 @@ def process_cascade(alllineobj:RecogLine,recognizer30,recognizer50,recognizer100
+             targetdflist100.append(lineobj)
+ 
+     targetdflistall=[]
+-    with ThreadPoolExecutor(thread_name_prefix="recognizer") as executor:
++    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="recognizer") as executor:
+         # The three recognizer models are independent. Start their initial jobs
+         # together, then submit only the lines that overflow into the next tier.
+         jobs30=[(lineobj,executor.submit(recognizer30.read,lineobj.npimg)) for lineobj in targetdflist30]
+@@ -722,6 +722,12 @@ def process_cascade(alllineobj:RecogLine,recognizer30,recognizer50,recognizer100
+     targetdflistall=sorted(targetdflistall)
+     return [t.pred_str for t in targetdflistall]
+ 
++def require_cuda_session(session, weights_path):
++    if "CUDAExecutionProvider" not in session.get_providers():
++        raise RuntimeError(f"CUDAExecutionProvider failed to initialize for {weights_path}")
++    session.disable_fallback()
++
++
+ def get_detector(args):
+     weights_path = args.det_weights
+     classes_path = args.det_classes
+@@ -734,6 +740,8 @@ def get_detector(args):
+                       iou_threshold=args.det_iou_threshold,
+                       overlap_threshold=getattr(args, "det_overlap_threshold", 0.9),
+                       device=args.device)
++    if getattr(args, "require_cuda", False):
++        require_cuda_session(detector.session, weights_path)
+     return detector
+ 
+ @lru_cache(maxsize=8)
+@@ -753,6 +761,8 @@ def get_recognizer(args,weights_path=None):
+     charlist=list(_load_charlist(os.path.abspath(classes_path)))
+     
+     recognizer = PARSEQ(model_path=weights_path,charlist=charlist,device=args.device)
++    if getattr(args, "require_cuda", False):
++        require_cuda_session(recognizer.session, weights_path)
+     if getattr(args, 'enable_tcy', False):
+         from tcy_wrapper import TateChuYokoWrapper
+         tcy_kwargs = {k: v for k, v in vars(args).items() if k.startswith('tcy_') and k != 'enable_tcy' and v is not None}
+@@ -1628,6 +1638,8 @@ def main(download_models=False):
+     parser.add_argument("--rec-weights", type=str, required=False, help="Path to parseq-tiny onnx file", default=str(base_dir / "model" / "parseq-ndl-24x768-100-tiny-153epoch-261124.onnx"))
+     parser.add_argument("--rec-classes", type=str, required=False, help="Path to list of class in yaml file", default=str(base_dir / "config" / "NDLmoji.yaml"))
+     parser.add_argument("--device", type=str, required=False, help="Device use (cpu or cuda)", choices=["cpu", "cuda"], default="cpu")
++    parser.add_argument("--require-cuda", action="store_true", help="Fail if a model session cannot run with CUDA")
++    parser.add_argument("--check-device", action="store_true", help="Initialize the four OCR model sessions and exit")
+     parser.add_argument("--enable-tcy", action="store_true", dest="enable_tcy", default=False, help="Enable tate-chuu-yoko (縦中横) detection for vertical text (e.g. newspaper OCR)")
+     parser.add_argument("--json-only", action="store_true", help="Disable .xml and .txt output and only output JSON")
+     parser.add_argument("--version", action="version", version=f"%(prog)s {application_version}")
+@@ -1644,11 +1656,18 @@ def main(download_models=False):
+             if v is not None:
+                 setattr(args, k, v)
+     args = parser.parse_args()
++    if args.require_cuda and args.device != "cuda":
++        parser.error("--require-cuda requires --device cuda")
+     if download_models:
+         try:
+             resolve_model_paths(args, base_dir / "model")
+         except RuntimeError as error:
+             parser.error(str(error))
++    if args.check_device:
++        get_detector(args)
++        for weights in (args.rec_weights30, args.rec_weights50, args.rec_weights):
++            get_recognizer(args, weights_path=weights)
++        return
+     process(args)
+ 
+ if __name__=="__main__":

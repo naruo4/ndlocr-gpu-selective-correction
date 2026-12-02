@@ -1,0 +1,17 @@
+/.engine/
+/.venv/
+/venv/
+/INPUT/
+/OUTPUT/
+/PIPELINE/work/
+/PIPELINE/pipeline_config.env
+/.pytest_cache/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.log
+*.onnx
+*.gguf
+*.pdf
