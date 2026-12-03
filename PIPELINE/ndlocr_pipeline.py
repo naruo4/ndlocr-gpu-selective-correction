@@ -450,12 +450,15 @@ def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, An
 
 def cuda_env() -> dict[str, str]:
     env = os.environ.copy()
+    # Include every CUDA 12 runtime component required by ORT's CUDA/cuDNN extras.
+    # These wheels install shared libraries in separate nvidia/*/lib directories.
+    cuda_components = ("cudnn", "cublas", "cuda_nvrtc", "cuda_runtime",
+                       "curand", "cufft", "nvjitlink")
     candidates = [Path(p) / "nvidia" / lib / "lib" for p in site.getsitepackages()
-                  for lib in ("cudnn", "cublas", "cuda_nvrtc")]
-    candidates += [
-        Path("/usr/local/cuda-12.8/lib64"),
-        Path("/usr/local/cuda/lib64"),
-    ]
+                  for lib in cuda_components]
+    for cuda_root in (Path("/usr/local/cuda-12.8"), Path("/usr/local/cuda-12.9"),
+                      Path("/usr/local/cuda")):
+        candidates.extend((cuda_root / "lib64", cuda_root / "targets/x86_64-linux/lib"))
     pieces = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
     pieces.extend(str(p) for p in candidates if p.is_dir())
     if pieces:
