@@ -221,10 +221,11 @@ def fingerprint(*parts: Any) -> str:
 
 
 def ocr_dependency_versions() -> dict[str, str]:
-    # Track PDF/XML, OCR configuration, reading order and progress dependencies.
+    # Track PDF/XML, OCR configuration, reading order, progress and image-processing dependencies.
     # Use installed versions, not just the requirements file, to identify caches.
     return {name: package_version(name) for name in (
         "pypdf", "Pillow", "lxml", "reportlab", "PyYAML", "networkx", "tqdm",
+        "numpy", "opencv-python-headless",
     )}
 
 

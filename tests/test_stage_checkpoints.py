@@ -46,6 +46,7 @@ class StageCheckpointTests(unittest.TestCase):
         dependencies = {
             "pypdf": "7.2.0", "Pillow": "13.0.0", "lxml": "6.2.1", "reportlab": "5.1.3",
             "PyYAML": "6.0.1", "networkx": "3.3", "tqdm": "4.66.4",
+            "numpy": "2.2.2", "opencv-python-headless": "4.11.0.86",
         }
 
         def keys(versions):
@@ -66,6 +67,7 @@ class StageCheckpointTests(unittest.TestCase):
             self.assertEqual(pipeline.ocr_dependency_versions(), {
                 name: f"{name}-installed" for name in (
                     "pypdf", "Pillow", "lxml", "reportlab", "PyYAML", "networkx", "tqdm",
+                    "numpy", "opencv-python-headless",
                 )
             })
 
