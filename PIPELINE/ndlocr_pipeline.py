@@ -273,6 +273,19 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
 
     module_check = "import onnxruntime,pypdfium2,PIL,reportlab,pypdf,cv2,lxml,networkx,yaml,tqdm"
     subprocess.check_call([str(py), "-c", module_check])
+    pdfium_versions = subprocess.check_output(
+        [str(py), "-c", (
+            "import pypdfium2 as p; "
+            "print(str(p.PYPDFIUM_INFO), str(p.PDFIUM_INFO))"
+        )],
+        text=True,
+    ).strip()
+    if not pdfium_versions.startswith("5."):
+        raise RuntimeError(
+            f"pypdfium2 v5 is required (installed: {pdfium_versions}). "
+            "Install PIPELINE/requirements-pipeline.txt and rerun scripts/setup_engine.sh."
+        )
+    print(f"PDFium : {pdfium_versions}")
     providers = subprocess.check_output(
         [str(py), "-c", "import onnxruntime as o;print(','.join(o.get_available_providers()))"],
         text=True,
@@ -307,7 +320,7 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
     preflight = {
         "python": py, "ocr": ocr, "engine_root": engine_root, "providers": providers,
         "settings": settings,
-        "ocr_fingerprint": fingerprint("ocr-v1", settings["PDF_DPI"], model_defs, engine_hashes),
+        "ocr_fingerprint": fingerprint("ocr-v2", settings["PDF_DPI"], model_defs, engine_hashes, pdfium_versions),
         "stage_code_hashes": {
             "stage1": [stage_hashes[name] for name in (
                 "stage0.py", "stage1_v1_4.py", "pdf_backend.py", "llm_response.py",

@@ -27,7 +27,9 @@ cp -n PIPELINE/pipeline_config.env.example PIPELINE/pipeline_config.env
 bash PIPELINE/run_ndlocr_pipeline.sh --check
 ```
 
-Setup fetches a pinned upstream commit into `.engine/ndlocr-lite` and applies a patch for single-worker recognition and CUDA checks. `--check` verifies the four model checksums and initializes the CUDA sessions. Individual operations may still be placed on the CPU. The pipeline stops if a whole model session falls back to the CPU.
+Setup fetches a pinned upstream commit into `.engine/ndlocr-lite` and applies patches for single-worker recognition, CUDA checks, and pypdfium2 v5 rendering. `--check` verifies the four model checksums and initializes the CUDA sessions. Individual operations may still be placed on the CPU. The pipeline stops if a whole model session falls back to the CPU.
+
+When upgrading an existing installation to pypdfium2 v5, reinstall the pinned dependencies and rerun `bash scripts/setup_engine.sh`. The setup adds the v5 rendering patch to a recognized CUDA-patched engine. Changing PDFium versions creates a new OCR and downstream cache; existing outputs and intermediate files are preserved.
 
 ## Running the pipeline
 

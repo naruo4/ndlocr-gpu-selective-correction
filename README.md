@@ -27,7 +27,9 @@ cp -n PIPELINE/pipeline_config.env.example PIPELINE/pipeline_config.env
 bash PIPELINE/run_ndlocr_pipeline.sh --check
 ```
 
-セットアップは上流の固定コミットを `.engine/ndlocr-lite` に取得し、認識処理を1ワーカーに制限する変更とCUDAチェックを適用します。`--check` は4つのモデルのSHA-256を確認してCUDAセッションを初期化します。個別の演算がCPUに配置される場合があります。モデルセッション全体がCPUへフォールバックしたときは停止します。
+セットアップは上流の固定コミットを `.engine/ndlocr-lite` に取得し、認識処理を1ワーカーに制限する変更、CUDAチェック、pypdfium2 v5対応パッチを適用します。`--check` は4つのモデルのSHA-256を確認してCUDAセッションを初期化します。個別の演算がCPUに配置される場合があります。モデルセッション全体がCPUへフォールバックしたときは停止します。
+
+既存環境からpypdfium2 v5へ更新する場合も、依存関係のインストールと `bash scripts/setup_engine.sh` を再実行してください。旧パッチだけを適用したエンジンにはv5対応パッチを追加します。PDFiumのバージョンが変わるため、初期OCRと後続の処理は新しいキャッシュで実行します。既存の出力・中間結果は削除しません。
 
 ## 実行と生成物
 

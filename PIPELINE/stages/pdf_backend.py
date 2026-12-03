@@ -64,7 +64,7 @@ def extract_text_pages(path: Path | str) -> list[str]:
             textpage = None
             try:
                 textpage = page.get_textpage()
-                out.append(textpage.get_text_range() or "")
+                out.append(textpage.get_text_bounded() or "")
             finally:
                 if textpage is not None:
                     textpage.close()

@@ -5,6 +5,7 @@ APP_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ENGINE_ROOT="${ENGINE_ROOT:-$APP_ROOT/.engine/ndlocr-lite}"
 PYTHON="${PIPELINE_PYTHON:-$APP_ROOT/.venv/bin/python}"
 PATCH="$APP_ROOT/patches/ndlocr-lite-v2-cuda.patch"
+PDFIUM_PATCH="$APP_ROOT/patches/ndlocr-lite-v2-pdfium5.patch"
 COMMIT="ba8bb854d7b3f8e904bebc47e710a9ce64ade939"
 UPSTREAM="https://github.com/ndl-lab/ndlocr-lite.git"
 
@@ -29,18 +30,25 @@ if [[ ! -e "$ENGINE_ROOT/.git" || "$(git -C "$ENGINE_ROOT" rev-parse HEAD)" != "
   exit 1
 fi
 
-if git -C "$ENGINE_ROOT" apply --reverse --check "$PATCH" 2>/dev/null; then
-  # Verify the entire tracked file matches upstream plus this patch.
-  actual="$(git -C "$ENGINE_ROOT" hash-object src/ocr.py)"
-  expected="$(sed -n 's/^index [^.]*\.\.\([[:xdigit:]]*\).*/\1/p' "$PATCH")"
-  if [[ "$actual" != "$expected" ]]; then
-    printf 'Unexpected changes in the patched engine src/ocr.py.\n' >&2
-    exit 1
+# Only migrate recognized engine states; never overwrite local custom edits.
+cuda_expected="$(sed -n 's/^index [^.]*\.\.\([[:xdigit:]]*\).*/\1/p' "$PATCH")"
+pdfium_expected="$(sed -n 's/^index [^.]*\.\.\([[:xdigit:]]*\).*/\1/p' "$PDFIUM_PATCH")"
+actual="$(git -C "$ENGINE_ROOT" hash-object src/ocr.py)"
+
+if [[ "$actual" != "$pdfium_expected" ]]; then
+  if [[ "$actual" != "$cuda_expected" ]]; then
+    if git -C "$ENGINE_ROOT" diff --quiet HEAD -- src/ocr.py; then
+      git -C "$ENGINE_ROOT" apply "$PATCH"
+    else
+      printf 'Unexpected changes in engine src/ocr.py. Patch skipped.\n' >&2
+      exit 1
+    fi
   fi
-elif git -C "$ENGINE_ROOT" diff --quiet HEAD -- src/ocr.py; then
-  git -C "$ENGINE_ROOT" apply "$PATCH"
-else
-  printf 'Unexpected changes in the engine src/ocr.py. Patch skipped.\n' >&2
+  git -C "$ENGINE_ROOT" apply "$PDFIUM_PATCH"
+fi
+
+if [[ "$(git -C "$ENGINE_ROOT" hash-object src/ocr.py)" != "$pdfium_expected" ]]; then
+  printf 'Unexpected changes in patched engine src/ocr.py.\n' >&2
   exit 1
 fi
 

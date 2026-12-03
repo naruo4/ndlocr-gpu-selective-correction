@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-STAGE3_VERSION = "stage3-v1.4-pdfium-hyphenfix-r2"
+STAGE3_VERSION = "stage3-v1.4-pdfium5-r3"
 UID_RE = re.compile(r"^p(?P<page>\d{4,})_o(?P<order>\d{4,})$")
 VALID_ACTIONS = {"KEEP", "REPLACE", "UNREADABLE", "UNRESOLVED"}
 
@@ -94,36 +94,19 @@ def normalize_pdf_compare(text: str) -> str:
 
 
 def _pdfium_text_all(textpage: Any) -> str:
-    """Extract all text without relying on version-sensitive default redirects."""
-    getter = getattr(textpage, "get_text_bounded", None)
-    if getter is not None:
-        return getter() or ""
-    return textpage.get_text_range() or ""
+    """Extract all text, including full Unicode, using the PDFium v5 API."""
+    return textpage.get_text_bounded() or ""
 
 
 def _pdfium_object_bounds(obj: Any) -> tuple[float, float, float, float]:
-    """Return page-object bounds across pypdfium2 v4/v5 API names."""
-    getter = getattr(obj, "get_bounds", None)
-    if getter is None:
-        getter = getattr(obj, "get_pos", None)
-    if getter is None:
-        raise RuntimeError(
-            "Unsupported pypdfium2 page-object API: neither get_bounds() nor get_pos() is available"
-        )
-    left, bottom, right, top = getter()
+    """Return page-object bounds using the PDFium v5 API."""
+    left, bottom, right, top = obj.get_bounds()
     return float(left), float(bottom), float(right), float(top)
 
 
 def _pdfium_image_px_size(obj: Any) -> tuple[int, int]:
-    """Return native image pixel size across pypdfium2 v4/v5 API names."""
-    getter = getattr(obj, "get_px_size", None)
-    if getter is None:
-        getter = getattr(obj, "get_size", None)
-    if getter is None:
-        raise RuntimeError(
-            "Unsupported pypdfium2 image API: neither get_px_size() nor get_size() is available"
-        )
-    width, height = getter()
+    """Return native image pixel size using the PDFium v5 API."""
+    width, height = obj.get_px_size()
     return int(width), int(height)
 
 

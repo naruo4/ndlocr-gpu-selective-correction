@@ -1,0 +1,28 @@
+diff --git a/src/ocr.py b/src/ocr.py
+index f317bde529e9aaf25f4f63e106603e0b3b89b615..2bba69f826a03280556ee29f62071b64729e45e1 100644
+--- a/src/ocr.py
++++ b/src/ocr.py
+@@ -1358,13 +1358,16 @@ def process_pdf_documents(args, pdf_paths: list[str]):
+         for page_index in range(len(pdf_doc)):
+             page_name = f"{output_stem}_{page_index + 1:05}.png"
+             print(f"[INFO] OCR PDF page {page_index + 1}/{len(pdf_doc)}: {pdf_path_obj.name}")
+-            rendered_pages = pdf_doc.render(
+-                pypdfium2.PdfBitmap.to_pil,
+-                page_indices=[page_index],
+-                scale=render_scale,
+-            )
+-            pil_image = next(iter(rendered_pages)).convert("RGB")
+-            img = np.array(pil_image)
++            page = pdf_doc[page_index]
++            bitmap = None
++            try:
++                bitmap = page.render(scale=render_scale)
++                # np.array copies the RGB pixels before releasing the PDFium bitmap.
++                img = np.array(bitmap.to_pil().convert("RGB"))
++            finally:
++                if bitmap is not None:
++                    bitmap.close()
++                page.close()
+             page_result = _run_ocr_on_image_array(
+                 detector=detector,
+                 recognizer30=recognizer30,
