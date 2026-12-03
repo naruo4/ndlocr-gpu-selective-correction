@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import ExitStack
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +220,17 @@ def fingerprint(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
+def ocr_dependency_versions() -> dict[str, str]:
+    # These libraries affect the initial OCR XML, images or intermediate PDF.
+    # Use installed versions, not just the requirements file, to identify caches.
+    return {name: package_version(name) for name in ("pypdf", "Pillow", "lxml", "reportlab")}
+
+
+def ocr_cache_fingerprint(pdf_dpi: str, model_defs: Any, engine_hashes: dict[str, str],
+                          pdfium_versions: str, dependencies: dict[str, str]) -> str:
+    return fingerprint("ocr-v3", pdf_dpi, model_defs, engine_hashes, pdfium_versions, dependencies)
+
+
 def bind_llm_model(preflight: dict[str, Any], model: str) -> dict[str, Any]:
     settings = {**preflight["settings"], "LLM_MODEL": model}
     code = preflight["stage_code_hashes"]
@@ -286,6 +298,8 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
             "Install PIPELINE/requirements-pipeline.txt and rerun scripts/setup_engine.sh."
         )
     print(f"PDFium : {pdfium_versions}")
+    dependency_versions = ocr_dependency_versions()
+    print("PDF deps: " + ", ".join(f"{name}={value}" for name, value in dependency_versions.items()))
     providers = subprocess.check_output(
         [str(py), "-c", "import onnxruntime as o;print(','.join(o.get_available_providers()))"],
         text=True,
@@ -320,7 +334,9 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
     preflight = {
         "python": py, "ocr": ocr, "engine_root": engine_root, "providers": providers,
         "settings": settings,
-        "ocr_fingerprint": fingerprint("ocr-v2", settings["PDF_DPI"], model_defs, engine_hashes, pdfium_versions),
+        "ocr_fingerprint": ocr_cache_fingerprint(
+            settings["PDF_DPI"], model_defs, engine_hashes, pdfium_versions, dependency_versions,
+        ),
         "stage_code_hashes": {
             "stage1": [stage_hashes[name] for name in (
                 "stage0.py", "stage1_v1_4.py", "pdf_backend.py", "llm_response.py",

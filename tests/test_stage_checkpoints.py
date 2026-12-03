@@ -42,6 +42,28 @@ class StageCheckpointTests(unittest.TestCase):
                     initial[first_difference:], changed[first_difference:],
                 )))
 
+    def test_pdf_dependency_updates_invalidate_ocr_and_downstream_caches(self):
+        dependencies = {"pypdf": "6.4.0", "Pillow": "12.3.0", "lxml": "5.4.0", "reportlab": "4.2.5"}
+
+        def keys(versions):
+            ocr_key = pipeline.ocr_cache_fingerprint("300", {}, {}, "5.15.2 159", versions)
+            bound = pipeline.bind_llm_model({**self.preflight, "ocr_fingerprint": ocr_key}, "test-model")
+            return tuple(bound[key] for key in (
+                "ocr_fingerprint", "stage1_fingerprint", "stage2_fingerprint", "fingerprint",
+            ))
+
+        before = keys(dependencies)
+        for name in dependencies:
+            with self.subTest(name=name):
+                self.assertTrue(all(a != b for a, b in zip(before, keys({**dependencies, name: "updated"}))))
+        self.assertEqual(before, keys(dict(reversed(list(dependencies.items())))))
+
+    def test_ocr_dependency_versions_reports_installed_versions(self):
+        with patch.object(pipeline, "package_version", side_effect=lambda name: f"{name}-installed"):
+            self.assertEqual(pipeline.ocr_dependency_versions(), {
+                name: f"{name}-installed" for name in ("pypdf", "Pillow", "lxml", "reportlab")
+            })
+
     def test_verified_ocr_is_reused_across_model_and_export_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
