@@ -13,27 +13,108 @@ An unofficial command-line tool that turns scanned books and other documents int
 
 **Text from every page informs candidate selection, while image-based correction is limited to candidate lines.** The goal is to make scanned documents searchable and keep their original appearance. AI can miss errors or make incorrect changes. If a line has no usable response after retries, its original OCR text is retained and the validation report lists it as unresolved. API failures and failures in PDF search or rendering validation stop publication.
 
+## Supported environments
+
+- Linux (x86_64) or Windows 11 with WSL2 (Ubuntu, x86_64). On Windows, run the OCR pipeline in WSL2 and LM Studio on Windows. Native Windows execution, macOS, AMD/Intel GPUs, and CPU-only execution are outside the supported scope.
+- An NVIDIA GPU and a driver compatible with CUDA 12.8 or later in the CUDA 12 series.
+- Python 3.12, Git, Bash, and internet access to download models and dependencies.
+- An OpenAI-compatible API with image input, such as [LM Studio](https://lmstudio.ai/).
+
+Tested configurations: Linux Mint 22.1 and Windows 11 + WSL2 (Ubuntu 26.04, tested inside a virtual machine), RTX 5070 Ti (16 GB), Python 3.12, ONNX Runtime GPU 1.26.0, CUDA 12 and cuDNN 9. LM Studio was tested with Qwen3-VL-8B and Qwen3.5-4B. Performance and compatibility with other GPUs or models are not guaranteed.
+
 ## Setup
 
-Tested on Linux Mint 22.1 (x86_64) with Python 3.12, an NVIDIA GeForce RTX 5070 Ti, CUDA 12.8, cuDNN 9, and ONNX Runtime GPU 1.26.0. You need an NVIDIA driver, compatible CUDA libraries, Git, and Bash. Correction requires an OpenAI-compatible API that accepts images. The tested setup used LM Studio with `qwen/qwen3-vl-8b`.
+### 1. Prepare the GPU and operating system
 
-From the repository root:
+**Linux:** Install the NVIDIA driver and run `nvidia-smi` in a terminal to confirm that your GPU is recognized.
+
+**Windows 11:** Install the NVIDIA driver on Windows. If WSL2 is not installed, run the following in an administrator PowerShell, then follow the prompts to restart and initialize Ubuntu.
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Check that Ubuntu is listed as version 2 in `wsl -l -v` in PowerShell. Run the following setup commands inside the Ubuntu terminal. Verify that `nvidia-smi` works in WSL too. **Do not install a Linux NVIDIA driver inside WSL.** See the [Microsoft WSL installation guide](https://learn.microsoft.com/windows/wsl/install) and [NVIDIA CUDA on WSL guide](https://docs.nvidia.com/cuda/wsl-user-guide/).
+
+The Python dependencies below install CUDA 12 and cuDNN 9 runtime libraries into the virtual environment. A separate, full CUDA Toolkit installation is normally unnecessary. The CUDA Version shown by `nvidia-smi` describes driver compatibility, not the version of the CUDA runtime actually in use.
+
+### 2. Clone the repository and prepare Python 3.12
+
+Run these commands as a regular user in Ubuntu, Linux Mint or WSL2 (adapt the package manager commands for other Linux distributions):
 
 ```bash
+sudo apt update
+sudo apt install -y git curl ca-certificates
+cd ~
+git clone https://github.com/naruo4/ndlocr-gpu-selective-correction.git
+cd ndlocr-gpu-selective-correction
+```
+
+For WSL2, keeping the repository in your Linux home directory (`~`) is recommended.
+
+**If Python 3.12 is available from your distribution** (e.g. Ubuntu 24.04, Linux Mint 22.x):
+
+```bash
+sudo apt install -y python3.12 python3.12-venv
 python3.12 -m venv .venv
+```
+
+**If Python 3.12 is not available from your distribution** (e.g. Ubuntu 26.04), use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install it instead. Choose only one of these two Python setup methods.
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+uv python install 3.12
+uv venv --python 3.12 --seed .venv
+```
+
+### 3. Install dependencies and the OCR engine
+
+Run as a regular user from the repository root:
+
+```bash
 .venv/bin/python -m pip install -r PIPELINE/requirements-pipeline.txt
 bash scripts/setup_engine.sh
-cp -n PIPELINE/pipeline_config.env.example PIPELINE/pipeline_config.env
+[ -f PIPELINE/pipeline_config.env ] || cp PIPELINE/pipeline_config.env.example PIPELINE/pipeline_config.env
+mkdir -p INPUT
 bash PIPELINE/run_ndlocr_pipeline.sh --check
 ```
 
-Setup fetches a pinned upstream commit into `.engine/ndlocr-lite` and applies patches for single-worker recognition, CUDA checks, and pypdfium2 v5 rendering. `--check` verifies the four model checksums and initializes the CUDA sessions. Individual operations may still be placed on the CPU. The pipeline stops if a whole model session falls back to the CPU.
+Setup fetches a pinned upstream NDLOCR-Lite commit into `.engine/ndlocr-lite` and applies patches for CUDA checks, single-worker recognition, and pypdfium2 v5 rendering. It also downloads the models and verifies their SHA-256 hashes. The first download may take some time and requires several GB of free storage.
 
-When upgrading an existing installation to pypdfium2 v5, reinstall the pinned dependencies and rerun `bash scripts/setup_engine.sh`. The setup adds the v5 rendering patch to a recognized CUDA-patched engine. Changing PDFium versions creates a new OCR and downstream cache; existing outputs and intermediate files are preserved.
+`--check` verifies dependencies, model hashes, and initializes all four CUDA model sessions. The message `[OK] Dependencies, weights and all four CUDA model sessions verified` indicates that OCR is ready. Individual operations may still run on the CPU, but the pipeline stops if an entire model session falls back to the CPU. This check does not contact LM Studio.
+
+### 4. Configure LM Studio
+
+1. Install LM Studio and download a vision-capable model (e.g. Qwen3.5-4B or Qwen3-VL-8B).
+2. Start the local API server from the Developer tab (default port: 1234).
+3. Set `LLM_BASE_URL` in `PIPELINE/pipeline_config.env` to match the running server.
+
+| Setup | Endpoint |
+| --- | --- |
+| LM Studio on the same Linux system | `http://127.0.0.1:1234/v1` (default) |
+| WSL2 connecting to Windows LM Studio (mirrored networking) | `http://127.0.0.1:1234/v1` |
+| WSL2 connecting to Windows LM Studio (NAT networking) | `http://<Windows host IP address>:1234/v1` |
+
+With WSL2 NAT networking, run `ip route show default` in Ubuntu; the address after `via` is normally the Windows host IP. Enable **Serve on Local Network** in LM Studio and allow connections from WSL through the Windows firewall only as needed. Restrict access to trusted networks, avoid exposing the server publicly, and use API token authentication where appropriate. CORS does not need to be enabled because the pipeline is not a browser client. Switching WSL networking modes is not required. See the [Microsoft WSL networking guide](https://learn.microsoft.com/windows/wsl/networking) and [LM Studio server settings](https://lmstudio.ai/docs/developer/core/server/settings).
+
+Check connectivity (replace the URL with your actual endpoint; include a Bearer token if authentication is enabled):
+
+```bash
+curl --fail --max-time 10 http://127.0.0.1:1234/v1/models
+```
+
+The default `LLM_MODEL=auto` selects the only loaded vision-capable model in LM Studio at the handoff after OCR. If more than one vision model is loaded, leave only the intended model. For other OpenAI-compatible APIs, configure `LLM_BASE_URL` (normally ending in `/v1`) and the exact `LLM_MODEL` identifier. If authentication is required, add `export LLM_API_KEY="your actual API token"` to the config file, then restrict its permissions with `chmod 600 PIPELINE/pipeline_config.env`. Comment out the default `LLM_REASONING_EFFORT=none` line if your API does not accept this parameter.
 
 ## Running the pipeline
 
-Start the local LM Studio server. The default `LLM_MODEL=auto` selects the only vision-capable model loaded after initial OCR. If several vision-capable models are loaded, leave the one you intend to use. The default endpoint is `http://127.0.0.1:1234/v1`. For other OpenAI-compatible servers, set an explicit model ID in `PIPELINE/pipeline_config.env`. Set `LLM_API_KEY` if authentication is required. To disable thinking, set `LLM_REASONING_EFFORT=none` if your API supports it.
+Place one or more PDFs in `INPUT/` and run from the repository root:
+
+```bash
+bash PIPELINE/run_ndlocr_pipeline.sh
+```
+
+To open the WSL input folder in Windows Explorer, run `explorer.exe "$(wslpath -w "$PWD/INPUT")"` in the Ubuntu terminal. To process an explicit PDF instead:
 
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh "/path/to/book.pdf"
@@ -41,11 +122,18 @@ bash PIPELINE/run_ndlocr_pipeline.sh "/path/to/book.pdf"
 
 With no PDF arguments, the tool processes PDFs in `INPUT/`. If GPU memory is limited, leave the LM Studio model unloaded during initial OCR. In an interactive run, load it when prompted after OCR. For unattended runs, the model must be available when correction starts.
 
-The default `OUTPUT/` contains `<name>_raw.txt`, `<name>_corrected.txt`, `<name>_corrected.json`, `<name>_corrected.pdf`, and validation and run reports. The source PDF is never overwritten. Intermediate files are stored in `PIPELINE/work/`. The pipeline caches the initial OCR results and the AI responses from candidate selection and image verification separately. It reuses each cache when its inputs and settings match. Changing only the output destination reuses the verified result. If an existing result conflicts, the pipeline saves the new run in a separate subdirectory. You can also specify an output directory explicitly. The first run after upgrading from the old cache layout rebuilds the cache.
+The default `OUTPUT/` contains `<name>_raw.txt`, `<name>_corrected.txt`, `<name>_corrected.json`, `<name>_corrected.pdf`, and validation and run reports. The source PDF is never overwritten. Intermediate files are stored in `PIPELINE/work/`. The pipeline caches the initial OCR results and the AI responses from candidate selection and image verification separately. It reuses each cache when its inputs and settings match. Changing only the output destination reuses the verified result. If an existing result conflicts, the pipeline saves the new run in a separate subdirectory. You can also specify an output directory explicitly. Changes to dependencies or OCR settings rerun the affected intermediate stages.
 
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh --work-dir "/path/to/work" --output-dir "/path/to/output" "/path/to/book.pdf"
 ```
+
+## Supported PDFs and limitations
+
+- The primary target is scanned books and documents stored as image PDFs. PDFs with an existing invisible OCR text layer can also be processed if the layer can be removed safely or the background can be reconstructed from dominant page images.
+- PDFs with visible text, complex vector graphics, or encryption may be unsupported or fail processing. If a safe background cannot be established while preserving the source appearance, PDF output stops; corrected TXT, JSON and other intermediate results remain in `PIPELINE/work/`.
+- AI correction cannot fix every recognition error. PDF validation checks searchability and visual appearance, not the correctness of every recognized character.
+- This project is an alpha release. Processing speed depends on the CPU, GPU, input PDF and AI model.
 
 ## Data and license
 

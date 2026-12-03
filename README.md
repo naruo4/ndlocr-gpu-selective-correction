@@ -13,27 +13,108 @@
 
 **全ページのテキストで文脈を確認し、画像を使う校正は候補行に絞る**のが、このパイプラインの特徴です。検索性と原本の見た目を両立することを目指しています。AIによる見落としや誤修正はあり得ます。個別の行で再試行後も有効な応答を得られなければ、元のOCRテキストを残し、検証レポートに未判定行として記録します。APIとの通信が失敗した場合や、検索・描画の検証を通らない場合は停止します。
 
+## 対応環境
+
+- Linux（x86_64）または Windows 11 + WSL2（Ubuntu、x86_64）。WindowsではOCRパイプラインをWSL2側、LM StudioをWindows側で実行できます。Windowsネイティブ実行、macOS、AMD・Intel GPU、CPUのみの実行は対象外です。
+- NVIDIA GPUとCUDA 12.8以降のCUDA 12系に対応するNVIDIAドライバー。
+- Python 3.12、Git、Bash、モデル・依存ライブラリを取得するためのインターネット接続。
+- 画像入力対応のOpenAI互換API（例：[LM Studio](https://lmstudio.ai/)）。
+
+動作確認環境：Linux Mint 22.1およびWindows 11 + WSL2（Ubuntu 26.04、仮想マシン内で検証）、RTX 5070 Ti（16 GB）、Python 3.12、ONNX Runtime GPU 1.26.0、CUDA 12系、cuDNN 9。LM Studioでは Qwen3-VL-8B、Qwen3.5-4B で確認しています。他のGPUやモデルでの性能・動作は保証しません。
+
 ## セットアップ
 
-検証環境は Linux Mint 22.1（x86_64）、Python 3.12、NVIDIA GeForce RTX 5070 Ti、CUDA 12.8系、cuDNN 9、ONNX Runtime GPU 1.26.0です。NVIDIAドライバーと互換性のあるCUDAライブラリ、Git、Bashが必要です。校正には画像入力対応のOpenAI互換APIを使います。LM Studioの `qwen/qwen3-vl-8b` で確認しています。
+### 1. GPUとOSの準備
 
-リポジトリのルートで以下を実行します。
+**Linux：** NVIDIAドライバーを導入し、端末で `nvidia-smi` を実行してGPUが認識されていることを確認してください。
+
+**Windows 11：** Windows側にNVIDIAドライバーをインストールします。WSL2が未導入の場合は管理者権限のPowerShellで次を実行し、案内に従って再起動・Ubuntuの初期設定を行います。
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+PowerShellの `wsl -l -v` でUbuntuがバージョン2になっていることを確認します。以降のコマンドはUbuntuの端末で実行してください。WSL内でも `nvidia-smi` でGPUを確認します。**WSL側にLinux用NVIDIAドライバーはインストールしないでください。** 詳細は [MicrosoftのWSL導入ガイド](https://learn.microsoft.com/ja-jp/windows/wsl/install) と [NVIDIA CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/) を参照してください。
+
+CUDA 12系・cuDNN 9の実行用ライブラリは、下記のPython依存関係と一緒に仮想環境へ導入します。通常、CUDA Toolkit一式を別途インストールする必要はありません。`nvidia-smi` のCUDA Version表示はドライバーの対応バージョンであり、実際に使用するCUDAランタイムのバージョンとは異なります。
+
+### 2. リポジトリとPython 3.12の準備
+
+Ubuntu・Linux MintまたはWSL2の一般ユーザーの端末で実行します（他のLinuxディストリビューションではパッケージ管理コマンドを読み替えてください）：
 
 ```bash
+sudo apt update
+sudo apt install -y git curl ca-certificates
+cd ~
+git clone https://github.com/naruo4/ndlocr-gpu-selective-correction.git
+cd ndlocr-gpu-selective-correction
+```
+
+WSL2ではLinux側のホームディレクトリ（`~`）への配置を推奨します。
+
+**Python 3.12が利用できる場合**（例：Ubuntu 24.04、Linux Mint 22.x）：
+
+```bash
+sudo apt install -y python3.12 python3.12-venv
 python3.12 -m venv .venv
+```
+
+**Python 3.12が標準パッケージにない場合**（例：Ubuntu 26.04）は、[uv](https://docs.astral.sh/uv/getting-started/installation/) でPython 3.12を用意します。上のPython導入コマンドとどちらか一方を実行してください。
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+uv python install 3.12
+uv venv --python 3.12 --seed .venv
+```
+
+### 3. 依存関係とOCRエンジンの導入
+
+リポジトリのルートで、一般ユーザーとして実行します。
+
+```bash
 .venv/bin/python -m pip install -r PIPELINE/requirements-pipeline.txt
 bash scripts/setup_engine.sh
-cp -n PIPELINE/pipeline_config.env.example PIPELINE/pipeline_config.env
+[ -f PIPELINE/pipeline_config.env ] || cp PIPELINE/pipeline_config.env.example PIPELINE/pipeline_config.env
+mkdir -p INPUT
 bash PIPELINE/run_ndlocr_pipeline.sh --check
 ```
 
-セットアップは上流の固定コミットを `.engine/ndlocr-lite` に取得し、認識処理を1ワーカーに制限する変更、CUDAチェック、pypdfium2 v5対応パッチを適用します。`--check` は4つのモデルのSHA-256を確認してCUDAセッションを初期化します。個別の演算がCPUに配置される場合があります。モデルセッション全体がCPUへフォールバックしたときは停止します。
+セットアップは固定コミットのNDLOCR-Liteを `.engine/ndlocr-lite` に取得し、CUDAチェック、認識処理の1ワーカー化、pypdfium2 v5対応パッチを適用します。モデルも取得しSHA-256を確認します。初回はダウンロードに時間がかかり、数GBの空き容量が必要です。
 
-既存環境からpypdfium2 v5へ更新する場合も、依存関係のインストールと `bash scripts/setup_engine.sh` を再実行してください。旧パッチだけを適用したエンジンにはv5対応パッチを追加します。PDFiumのバージョンが変わるため、初期OCRと後続の処理は新しいキャッシュで実行します。既存の出力・中間結果は削除しません。
+`--check` は依存ライブラリ、モデルのハッシュ、4つのCUDAモデルセッションの初期化を確認します。`[OK] Dependencies, weights and all four CUDA model sessions verified` が出ればOCRの準備は完了です。個別の演算はCPUに配置される場合がありますが、モデルセッション全体がCPUへフォールバックした場合は停止します。この確認ではLM Studioに接続しません。
+
+### 4. LM Studioの設定
+
+1. LM Studioをインストールし、画像入力対応モデル（例：Qwen3.5-4B、Qwen3-VL-8B）をダウンロードします。
+2. Developer画面からローカルAPIサーバーを起動します（既定ポート：1234）。
+3. `PIPELINE/pipeline_config.env` の `LLM_BASE_URL` を実際のサーバーに合わせます。
+
+| 実行環境 | 接続先 |
+| --- | --- |
+| 同じLinux環境でLM Studioを実行 | `http://127.0.0.1:1234/v1`（既定値） |
+| WSL2からWindowsのLM Studioへ接続（ミラーモード） | `http://127.0.0.1:1234/v1` |
+| WSL2からWindowsのLM Studioへ接続（NATモード） | `http://<WindowsホストのIPアドレス>:1234/v1` |
+
+WSL2がNATモードの場合は、Ubuntu端末で `ip route show default` を実行し、通常は `via` の後ろにあるWindowsホストのIPアドレスを使用します。LM Studioの **Serve on Local Network** を有効にし、必要な場合に限りWindowsファイアウォールでWSLからの接続を許可してください。信頼できるネットワークに限定し、外部公開は避け、必要に応じAPIトークン認証を有効にします。ブラウザからのアクセスではないためCORSの有効化は不要です。ネットワークモードを変更する必要はありません。詳しくは [MicrosoftのWSLネットワークガイド](https://learn.microsoft.com/ja-jp/windows/wsl/networking) と [LM Studioのサーバー設定](https://lmstudio.ai/docs/developer/core/server/settings) を参照してください。
+
+接続確認（URLは実際の接続先に置き換えてください。認証を有効にした場合はBearerトークンを付けます）：
+
+```bash
+curl --fail --max-time 10 http://127.0.0.1:1234/v1/models
+```
+
+既定の `LLM_MODEL=auto` は、OCR完了後のハンドオフ時にLM Studioのロード済み画像入力対応モデルを1つ選びます。複数の画像対応モデルがロードされている場合は、使用する1つだけを残してください。他のOpenAI互換APIを使用する場合は `LLM_BASE_URL`（通常は `/v1` まで）と正確な `LLM_MODEL` を設定します。認証が必要なら設定ファイルに `export LLM_API_KEY="実際のAPIトークン"` を追記し、`chmod 600 PIPELINE/pipeline_config.env` で他のユーザーからの読み取りを制限してください。既定の `LLM_REASONING_EFFORT=none` に対応しないAPIでは、この設定行をコメントアウトしてください。
 
 ## 実行と生成物
 
-LM Studioのローカルサーバーを起動します。既定の `LLM_MODEL=auto` では、初期OCRの後にロード済みの画像入力対応モデルを1つ選びます。対応モデルが複数ロードされているときは、使うモデルを1つだけ残してください。既定の接続先は `http://127.0.0.1:1234/v1` です。他のOpenAI互換APIでは `PIPELINE/pipeline_config.env` にモデルIDを設定します。認証が必要な場合は `LLM_API_KEY`、思考モードを切る場合はAPIが対応していれば `LLM_REASONING_EFFORT=none` を設定します。
+PDFファイルを `INPUT/` に置き、リポジトリのルートで実行します。
+
+```bash
+bash PIPELINE/run_ndlocr_pipeline.sh
+```
+
+WindowsのエクスプローラーからWSL側の入力フォルダを開くには、Ubuntu端末で `explorer.exe "$(wslpath -w "$PWD/INPUT")"` を実行します。PDFを個別指定する場合は次のように実行します。
 
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh "/path/to/book.pdf"
@@ -41,11 +122,18 @@ bash PIPELINE/run_ndlocr_pipeline.sh "/path/to/book.pdf"
 
 引数を省略すると `INPUT/` 内のPDFを処理します。GPUメモリに余裕がなければ、初期OCR中はLM Studioのモデルをアンロードし、対話モードでOCR終了後の案内が出たときにロードしてください。非対話実行では、校正開始時にモデルが利用できる必要があります。
 
-通常は `OUTPUT/` に `<名前>_raw.txt`、`<名前>_corrected.txt`、`<名前>_corrected.json`、`<名前>_corrected.pdf` と検証・実行レポートを出力します。原本PDFは上書きしません。中間結果は `PIPELINE/work/` に残ります。初期OCRの結果、候補抽出と画像校正で得たAIの応答を個別に保存し、同じ入力と条件なら自動で再利用します。保存先だけを変更しても処理をやり直す必要はありません。同じ名前の既存結果がある場合は、実行ごとに別のサブフォルダへ保存します。出力先は明示的に指定することもできます。 旧方式の作業フォルダから更新した場合は、新方式のキャッシュを作る初回に再処理が必要です。
+通常は `OUTPUT/` に `<名前>_raw.txt`、`<名前>_corrected.txt`、`<名前>_corrected.json`、`<名前>_corrected.pdf` と検証・実行レポートを出力します。原本PDFは上書きしません。中間結果は `PIPELINE/work/` に残ります。初期OCRの結果、候補抽出と画像校正で得たAIの応答を個別に保存し、同じ入力と条件なら自動で再利用します。保存先だけを変更しても処理をやり直す必要はありません。同じ名前の既存結果がある場合は、実行ごとに別のサブフォルダへ保存します。出力先は明示的に指定することもできます。依存関係やOCR条件を変更すると、該当する中間処理を再実行します。
 
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh --work-dir "/path/to/work" --output-dir "/path/to/output" "/path/to/book.pdf"
 ```
+
+## 対応PDFと制約
+
+- 主な対象は書籍や文書のスキャン画像PDFです。既に不可視のOCRテキスト層があるPDFは、その層を安全に取り除けるか、各ページの主要画像を使って背景を再構成できる場合に処理します。
+- 可視テキスト・複雑なベクター要素を含むPDF、暗号化PDFなどは対象外または処理に失敗する場合があります。元の見た目を保った背景を確保できない場合はPDF出力を停止し、校正済みTXT・JSONなどの中間結果は `PIPELINE/work/` に保持します。
+- AIは認識誤りをすべて修正するものではありません。出力のPDF検証は検索性と外観の確認であり、文章の正確性を保証するものではありません。
+- 本プロジェクトはアルファ版です。実行速度はCPU、GPU、入力PDF、使用するAIモデルによって異なります。
 
 ## データとライセンス
 
