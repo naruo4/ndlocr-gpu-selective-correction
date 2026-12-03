@@ -4,7 +4,7 @@ set -uo pipefail
 PIPE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 BASE="${NDLOCR_ROOT:-$(dirname -- "$PIPE")}"
 CFG="$PIPE/pipeline_config.env"
-APP="$PIPE/ndlocr_pipeline.py"
+APP="$PIPE/pipeline_console.py"
 
 if [[ -f "$CFG" ]]; then
   # shellcheck disable=SC1090

@@ -312,6 +312,7 @@ class OpenAICompatibleClient:
 
     def __init__(self, cfg: LLMConfig, raw_dir: Path):
         self.cfg = cfg
+        self.reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "").strip()
         self.raw_dir = raw_dir
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         self.model = cfg.model.strip() or self._discover_model()
@@ -422,6 +423,8 @@ class OpenAICompatibleClient:
             "uids": [r["uid"] for r in flat],
             "pages": compact,
         }
+        if self.reasoning_effort:
+            obj["reasoning_effort"] = self.reasoning_effort
         raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -498,6 +501,8 @@ class OpenAICompatibleClient:
         }
 
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         obj = self._request("POST", url, payload)
         choice = obj["choices"][0]
         msg = choice["message"]
@@ -1149,7 +1154,8 @@ def main() -> int:
         max_tokens=args.max_tokens,
         retries=args.retries,
     )
-    client = OpenAICompatibleClient(cfg, args.out / "llm_raw")
+    cache_dir = os.getenv("NDLOCR_STAGE1_CACHE_DIR")
+    client = OpenAICompatibleClient(cfg, Path(cache_dir) if cache_dir else args.out / "llm_raw")
     print(f"LLM endpoint: {args.base_url}")
     print(f"LLM model: {client.model}")
     print(f"OCR lines: {len(rows)} / rule seeds: {len(rules)}")

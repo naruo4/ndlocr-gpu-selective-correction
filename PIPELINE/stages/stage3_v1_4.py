@@ -19,7 +19,7 @@ from typing import Any, Iterable
 
 STAGE3_VERSION = "stage3-v1.4-pdfium-hyphenfix-r2"
 UID_RE = re.compile(r"^p(?P<page>\d{4,})_o(?P<order>\d{4,})$")
-VALID_ACTIONS = {"KEEP", "REPLACE", "UNREADABLE"}
+VALID_ACTIONS = {"KEEP", "REPLACE", "UNREADABLE", "UNRESOLVED"}
 
 
 def sha256_file(path: Path) -> str:
@@ -365,6 +365,7 @@ def validate_and_apply(source_json_path: Path, corrections_path: Path) -> ApplyR
     original_mismatches: list[dict[str, Any]] = []
     empty_replacements: list[dict[str, Any]] = []
     replacement_entries: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
     action_counts = Counter()
 
     for d in decisions:
@@ -406,6 +407,8 @@ def validate_and_apply(source_json_path: Path, corrections_path: Path) -> ApplyR
                 "expected_original": expected,
                 "actual_source_text": actual,
             })
+        if action == "UNRESOLVED":
+            unresolved.append({"uid": uid, "page": page_no, "disposition": "original_ocr_retained"})
         if action == "REPLACE":
             corrected_text = d.get("corrected")
             if not isinstance(corrected_text, str) or corrected_text == "":
@@ -447,7 +450,8 @@ def validate_and_apply(source_json_path: Path, corrections_path: Path) -> ApplyR
         "source_pages": pages_before,
         "source_ocr_lines": lines_before,
         "stage2_candidates": len(decisions),
-        "actions": {k: action_counts.get(k, 0) for k in ["KEEP", "REPLACE", "UNREADABLE"]},
+        "actions": {k: action_counts[k] for k in ("KEEP", "REPLACE", "UNREADABLE", "UNRESOLVED")},
+        "unresolved": unresolved,
         "planned_replacements": len(replacement_entries),
         "duplicate_uids": duplicate_uids,
         "invalid_actions": invalid_actions,
@@ -846,7 +850,9 @@ def _render_pdfium_image(doc, page_index: int, dpi: int):
         page.close()
 
 
-def compare_visual_samples(reference_pdf: Path, candidate_pdf: Path, dpi: int) -> list[dict[str, Any]]:
+def compare_visual_samples(
+    reference_pdf: Path, candidate_pdf: Path, dpi: int, extra_page_indices: Iterable[int] = (),
+) -> list[dict[str, Any]]:
     try:
         import pypdfium2 as pdfium
     except ImportError as exc:
@@ -855,7 +861,8 @@ def compare_visual_samples(reference_pdf: Path, candidate_pdf: Path, dpi: int) -
     out = pdfium.PdfDocument(str(candidate_pdf))
     try:
         visual = []
-        for idx in pick_visual_samples(min(len(out), len(ref))):
+        page_indices = set(pick_visual_samples(min(len(out), len(ref)))) | set(extra_page_indices)
+        for idx in sorted(page_indices):
             a = _render_pdfium_image(ref, idx, dpi)
             b = _render_pdfium_image(out, idx, dpi)
             same_shape = a.size == b.size and a.mode == b.mode
@@ -883,6 +890,95 @@ def build_corrected_pdf_pypdf(base_pdf: Path, corrected_json: dict[str, Any], ou
     overlay_path = output_tmp.with_name(output_tmp.stem + ".overlay.pdf")
     build_overlay_pdf(corrected_json, base_pdf, overlay_path)
     merge_overlay(base_pdf, overlay_path, output_tmp)
+
+
+def ocr_line_bounds(line: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    points = line.get("boundingBox")
+    if not isinstance(points, list) or len(points) < 4:
+        return None
+    try:
+        xs = [float(point[0]) for point in points[:4]]
+        ys = [float(point[1]) for point in points[:4]]
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    xmin, ymin, xmax, ymax = min(xs), min(ys), max(xs), max(ys)
+    if not all(math.isfinite(value) for value in xs + ys) or xmin >= xmax or ymin >= ymax:
+        return None
+    return xmin, ymin, xmax, ymax
+
+
+def is_vertical_line(line: dict[str, Any], width: float, height: float) -> bool:
+    flag = line.get("isVertical")
+    if isinstance(flag, str):
+        return flag.strip().lower() == "true"
+    if isinstance(flag, bool):
+        return flag
+    return height > width
+
+
+def boxes_overlap(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    return (
+        width >= 0.65 * min(a[2] - a[0], b[2] - b[0])
+        and height >= 0.65 * min(a[3] - a[1], b[3] - b[1])
+    )
+
+
+def separate_overlapping_text(
+    document: dict[str, Any], missing_positions: Iterable[tuple[int, int]],
+) -> tuple[dict[str, Any], set[int]]:
+    """Separate colliding horizontal lines in the invisible overlay only."""
+    affected = {}
+    for page_number, order in missing_positions:
+        affected.setdefault(page_number - 1, set()).add(order)
+
+    overlay = {**document, "contents": document["contents"].copy()}
+    adjusted_pages = set()
+    for page_index, missing_orders in affected.items():
+        lines = document["contents"][page_index]
+        bounds = {}
+        for order, line in enumerate(lines):
+            if not isinstance(line, dict) or not normalize_no_ws(line.get("text", "")):
+                continue
+            box = ocr_line_bounds(line)
+            if box and not is_vertical_line(line, box[2] - box[0], box[3] - box[1]):
+                bounds[order] = box
+        adjusted = lines.copy()
+        seen = set()
+        for order in sorted(missing_orders & bounds.keys()):
+            if order in seen:
+                continue
+            group = {order}
+            queue = [order]
+            while queue:
+                current = queue.pop()
+                neighbours = {
+                    other for other, b in bounds.items()
+                    if other not in group and boxes_overlap(bounds[current], b)
+                }
+                group.update(neighbours)
+                queue.extend(neighbours)
+            seen.update(group)
+            if len(group) < 2:
+                continue
+            top = min(bounds[member][1] for member in group)
+            bottom = max(bounds[member][3] for member in group)
+            band = (bottom - top) / len(group)
+            if band < 2:
+                continue
+            # Keep the invisible lines within the original group and space their baselines.
+            for index, member in enumerate(sorted(group)):
+                xmin, _, xmax, _ = bounds[member]
+                upper = top + (index + 0.06) * band
+                lower = top + (index + 0.82) * band
+                adjusted[member] = {
+                    **lines[member],
+                    "boundingBox": [[xmin, upper], [xmin, lower], [xmax, upper], [xmax, lower]],
+                }
+            overlay["contents"][page_index] = adjusted
+            adjusted_pages.add(page_index)
+    return overlay, adjusted_pages
 
 
 def build_overlay_pdf(corrected_json: dict[str, Any], base_pdf: Path, overlay_path: Path) -> None:
@@ -927,36 +1023,20 @@ def build_overlay_pdf(corrected_json: dict[str, Any], base_pdf: Path, overlay_pa
             # JSON/TXT remain byte-for-byte deterministic.  Only the PDF layer
             # receives the narrow compatibility-ideograph normalization.
             text = normalize_pdf_layer_text(str(line.get("text", "")))
-            bbox = line.get("boundingBox")
-            if not text or not isinstance(bbox, list) or len(bbox) < 4:
+            bounds = ocr_line_bounds(line)
+            if not text or bounds is None:
                 continue
-            try:
-                xs = [float(pt[0]) for pt in bbox[:4]]
-                ys = [float(pt[1]) for pt in bbox[:4]]
-                xmin, xmax = min(xs), max(xs)
-                ymin, ymax = min(ys), max(ys)
-                line_w_px = xmax - xmin
-                line_h_px = ymax - ymin
-            except Exception:
-                continue
-            if line_w_px <= 0 or line_h_px <= 0:
-                continue
+            xmin, ymin, xmax, ymax = bounds
+            line_w_px = xmax - xmin
+            line_h_px = ymax - ymin
 
             x = xmin * sx
             y_top = page_h - ymin * sy
             bw = line_w_px * sx
             bh = line_h_px * sy
-            raw_vertical = line.get("isVertical")
-            if isinstance(raw_vertical, str):
-                is_vertical = raw_vertical.strip().lower() == "true"
-            elif isinstance(raw_vertical, bool):
-                is_vertical = raw_vertical
-            else:
-                is_vertical = line_h_px > line_w_px
-
             tx = c.beginText()
             tx.setTextRenderMode(3)  # invisible but searchable/selectable
-            if is_vertical:
+            if is_vertical_line(line, line_w_px, line_h_px):
                 font_size = max(0.5, min(bw * 0.82, 72.0))
                 tx.setFont(font_name, font_size)
                 try:
@@ -1018,7 +1098,10 @@ def pick_visual_samples(page_count: int) -> list[int]:
     return sorted(v for v in vals if 0 <= v < page_count)
 
 
-def validate_pdf(output_pdf: Path, visual_reference_pdf: Path, corrected_json: dict[str, Any], replacements: list[dict[str, Any]], dpi: int) -> dict[str, Any]:
+def validate_pdf(
+    output_pdf: Path, visual_reference_pdf: Path, corrected_json: dict[str, Any],
+    replacements: list[dict[str, Any]], dpi: int, extra_page_indices: Iterable[int] = (),
+) -> dict[str, Any]:
     try:
         import pypdfium2 as pdfium
     except ImportError as exc:
@@ -1066,6 +1149,7 @@ def validate_pdf(output_pdf: Path, visual_reference_pdf: Path, corrected_json: d
         line_total = 0
         line_hits = 0
         line_misses: list[dict[str, Any]] = []
+        missing_positions: list[tuple[int, int]] = []
         for pno, page in enumerate(corrected_json.get("contents", []), 1):
             page_text = normalize_pdf_compare(extracted_pages[pno - 1]) if pno <= len(extracted_pages) else ""
             for order, line in enumerate(page):
@@ -1077,11 +1161,13 @@ def validate_pdf(output_pdf: Path, visual_reference_pdf: Path, corrected_json: d
                 line_total += 1
                 if text in page_text:
                     line_hits += 1
-                elif len(line_misses) < 100:
-                    line_misses.append({"page_number": pno, "order": order, "text": line.get("text", "")})
+                else:
+                    missing_positions.append((pno, order))
+                    if len(line_misses) < 100:
+                        line_misses.append({"page_number": pno, "order": order, "text": line.get("text", "")})
         line_hit_rate = line_hits / max(line_total, 1)
 
-        visual = compare_visual_samples(visual_reference_pdf, output_pdf, dpi)
+        visual = compare_visual_samples(visual_reference_pdf, output_pdf, dpi, extra_page_indices)
 
         status = "OK"
         errors = []
@@ -1115,6 +1201,7 @@ def validate_pdf(output_pdf: Path, visual_reference_pdf: Path, corrected_json: d
             "full_line_search_total": line_total,
             "full_line_search_hit_rate": line_hit_rate,
             "full_line_search_misses_sample": line_misses,
+            "full_line_missing_positions": missing_positions,
             "old_ocr_exact_line_hits": old_found,
             "pdf_text_normalization": "comparison only: PDFium U+0002 hyphenation marker -> ASCII hyphen; CJK compatibility ideographs U+F900-U+FAFF -> NFKC; PDF layer preserves original text",
             "pdfium_hyphen_marker_count": sum(t.count("\x02") for t in extracted_pages),
@@ -1141,6 +1228,8 @@ def make_validation_text(apply_report: dict[str, Any], pdf_report: dict[str, Any
         f"Original mismatches: {len(apply_report.get('original_text_mismatches', []))}",
         f"Duplicate uids: {len(apply_report.get('duplicate_uids', []))}",
     ]
+    for row in apply_report.get("unresolved", []):
+        lines.append(f"UNRESOLVED (original OCR retained): p.{row['page']} {row['uid']}")
     if pdf_inspection:
         lines += [
             "",
@@ -1160,6 +1249,9 @@ def make_validation_text(apply_report: dict[str, Any], pdf_report: dict[str, Any
             f"Full OCR-line search: {pdf_report.get('full_line_search_hits')}/{pdf_report.get('full_line_search_total')}",
             f"Old OCR exact-line hits: {len(pdf_report.get('old_ocr_exact_line_hits', []))}",
         ]
+        if pdf_report.get("overlay_adjusted_pages"):
+            pages = ", ".join(str(page) for page in pdf_report["overlay_adjusted_pages"])
+            lines.append(f"Overlapping invisible text separated on pages: {pages}")
         for e in pdf_report.get("errors", []):
             lines.append(f"  ERROR: {e}")
     return "\n".join(lines) + "\n"
@@ -1378,6 +1470,21 @@ def main() -> int:
 
             # Validate before publishing final PDF.
             pdf_report = validate_pdf(output_tmp, selected, corrected_doc, apply_result.replacements, args.visual_sample_dpi)
+            if (
+                pdf_report["full_line_missing_positions"]
+                and pdf_report["page_count"] == pdf_report["expected_page_count"]
+                and all(sample["pixel_byte_diff_ratio"] <= 0.0005 for sample in pdf_report["visual_samples"])
+            ):
+                overlay_doc, pages = separate_overlapping_text(corrected_doc, pdf_report["full_line_missing_positions"])
+                if pages:
+                    adjusted_pages = sorted(page + 1 for page in pages)
+                    print(f"[PDF retry] Separating overlapping invisible text on pages {adjusted_pages}")
+                    build_corrected_pdf_pypdf(base_pdf, overlay_doc, output_tmp)
+                    pdf_report = validate_pdf(
+                        output_tmp, selected, corrected_doc, apply_result.replacements,
+                        args.visual_sample_dpi, pages,
+                    )
+                    pdf_report["overlay_adjusted_pages"] = adjusted_pages
             if pdf_report["status"] != "OK":
                 atomic_write_json(pdf_validation_path, pdf_report)
                 atomic_write_text(validation_text_path, make_validation_text(apply_result.report, pdf_report, pdf_inspection))

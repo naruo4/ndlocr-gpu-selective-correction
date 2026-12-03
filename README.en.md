@@ -11,7 +11,7 @@ An unofficial command-line tool that turns scanned books and other documents int
 3. **Image verification.** A vision model checks candidate lines against crops of the source page and their surroundings. It can take a second look at just the target line. Only accepted replacements are applied. Lines judged unreadable retain their original OCR text.
 4. **Searchable PDF generation.** The pipeline applies corrections line by line and overlays invisible text on the page backgrounds. It selects a background based on PDF structure and checks page counts, text extraction, and sample renders.
 
-**Text from every page informs candidate selection, while image-based correction is limited to candidate lines.** The goal is to make scanned documents searchable and keep their original appearance. AI can miss errors or make incorrect changes. The pipeline stops before publishing a PDF if it cannot handle the page backgrounds safely.
+**Text from every page informs candidate selection, while image-based correction is limited to candidate lines.** The goal is to make scanned documents searchable and keep their original appearance. AI can miss errors or make incorrect changes. If a line has no usable response after retries, its original OCR text is retained and the validation report lists it as unresolved. API failures and failures in PDF search or rendering validation stop publication.
 
 ## Setup
 
@@ -31,7 +31,7 @@ Setup fetches a pinned upstream commit into `.engine/ndlocr-lite` and applies a 
 
 ## Running the pipeline
 
-Start the local LM Studio server and check `LLM_BASE_URL` and `LLM_MODEL` in `PIPELINE/pipeline_config.env`. The default endpoint is `http://127.0.0.1:1234/v1`. If authentication is required, set `LLM_API_KEY` in the local configuration file.
+Start the local LM Studio server. The default `LLM_MODEL=auto` selects the only vision-capable model loaded after initial OCR. If several vision-capable models are loaded, leave the one you intend to use. The default endpoint is `http://127.0.0.1:1234/v1`. For other OpenAI-compatible servers, set an explicit model ID in `PIPELINE/pipeline_config.env`. Set `LLM_API_KEY` if authentication is required. To disable thinking, set `LLM_REASONING_EFFORT=none` if your API supports it.
 
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh "/path/to/book.pdf"
@@ -39,7 +39,7 @@ bash PIPELINE/run_ndlocr_pipeline.sh "/path/to/book.pdf"
 
 With no PDF arguments, the tool processes PDFs in `INPUT/`. If GPU memory is limited, leave the LM Studio model unloaded during initial OCR. In an interactive run, load it when prompted after OCR. For unattended runs, the model must be available when correction starts.
 
-The default `OUTPUT/` contains `<name>_raw.txt`, `<name>_corrected.txt`, `<name>_corrected.json`, `<name>_corrected.pdf`, and validation and run reports. The source PDF is never overwritten. Intermediate files in `PIPELINE/work/` can be reused with the same input and processing settings. Use a separate output directory to compare results with different settings.
+The default `OUTPUT/` contains `<name>_raw.txt`, `<name>_corrected.txt`, `<name>_corrected.json`, `<name>_corrected.pdf`, and validation and run reports. The source PDF is never overwritten. Intermediate files are stored in `PIPELINE/work/`. The pipeline caches the initial OCR results and the AI responses from candidate selection and image verification separately. It reuses each cache when its inputs and settings match. Changing only the output destination reuses the verified result. If an existing result conflicts, the pipeline saves the new run in a separate subdirectory. You can also specify an output directory explicitly. The first run after upgrading from the old cache layout rebuilds the cache.
 
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh --work-dir "/path/to/work" --output-dir "/path/to/output" "/path/to/book.pdf"

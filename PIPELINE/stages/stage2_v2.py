@@ -16,7 +16,8 @@ Key design change from v1:
 Actions:
   KEEP       : transcription matches original (whitespace differences ignored)
   REPLACE    : image clearly transcribes to a different string
-  UNREADABLE : model/image is ambiguous or validation fails
+  UNREADABLE : model/image is ambiguous or verification disagrees
+  UNRESOLVED : no usable response after recovery; retain original OCR
 
 Safety:
   Source NDLOCR JSON/TXT/PDF are never modified in Stage 2.
@@ -29,6 +30,7 @@ import base64
 import csv
 import hashlib
 import html
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -43,6 +45,7 @@ from llm_response import redact_api_key
 
 VERSION = "stage2-v2.0"
 UNREADABLE_TOKEN = "<<UNREADABLE>>"
+ACTIONS = ("KEEP", "REPLACE", "UNREADABLE", "UNRESOLVED")
 
 SYSTEM_PROMPT = f"""あなたは日本語書籍のOCR画像転記器です。
 
@@ -234,12 +237,21 @@ def prepare_images(stage1_dir: Path, cand: dict, out_dir: Path) -> tuple[Path | 
     return target_path, context_path, ""
 
 
+class TranscriptionResponseError(RuntimeError):
+    """The API replied but did not provide a usable transcription."""
+
+
+class TranscriptionTruncated(TranscriptionResponseError):
+    """The response ended at its token limit."""
+
+
 class VisionTranscriber:
     def __init__(self, base_url: str, model: str, api_key: str, timeout: int, max_tokens: int, retries: int):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self.max_tokens = max_tokens
+        self.reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "").strip()
         self.retries = retries
         self.model = model.strip() or discover_model(self.base_url, api_key)
         if not self.model:
@@ -252,12 +264,12 @@ class VisionTranscriber:
         try:
             obj = json.loads(s)
             if isinstance(obj, dict):
-                u = bool(obj.get("unreadable", False))
-                t = str(obj.get("text", ""))
-                if u:
+                unreadable = obj.get("unreadable")
+                text = obj.get("text")
+                if unreadable is True:
                     return "", True
-                if t:
-                    return t, False
+                if unreadable is False and isinstance(text, str) and text.strip():
+                    return text, False
         except Exception:
             pass
 
@@ -273,8 +285,8 @@ class VisionTranscriber:
                     t = json.loads('"' + tm.group(1) + '"')
                 except Exception:
                     t = ""
-                if t:
-                    return str(t), False
+                if t.strip():
+                    return t, False
 
         # Last conservative fallback: exact sentinel.
         if s == UNREADABLE_TOKEN:
@@ -305,7 +317,15 @@ class VisionTranscriber:
         return {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": (
+                        "TARGET画像は1枚です。対象行の文字だけを見たまま転記してください。"
+                        "画像にない文字は補わず、判読できなければ unreadable=true、"
+                        "text は空文字にしてください。説明は不要です。"
+                        if target_only else SYSTEM_PROMPT
+                    ),
+                },
                 {"role": "user", "content": content},
             ],
             "chat_template_kwargs": {"enable_thinking": False},
@@ -331,8 +351,15 @@ class VisionTranscriber:
             "stream": False,
         }
 
-    def transcribe_once(self, cand: dict, target_path: Path, context_path: Path | None, target_only: bool) -> tuple[str, bool, dict]:
+    def transcribe_once(
+        self, cand: dict, target_path: Path, context_path: Path | None, target_only: bool,
+        *, max_tokens: int | None = None,
+    ) -> tuple[str, bool, dict]:
         payload = self._payload(cand, target_path, context_path, target_only)
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         url = self.base_url + "/chat/completions"
         last_err = None
 
@@ -341,23 +368,37 @@ class VisionTranscriber:
                 obj = http_json("POST", url, payload, self.api_key, self.timeout)
                 choice = obj["choices"][0]
                 msg = choice["message"]
-                content = str(msg.get("content") or "")
+                if choice.get("finish_reason") == "length":
+                    # Repeating the same request does not remove its token limit.
+                    last_err = TranscriptionTruncated("output reached max_tokens")
+                    break
+                content = msg.get("content")
+                if not isinstance(content, str):
+                    raise ValueError("missing text content")
                 text, unreadable = self._parse_response(content)
                 return text, unreadable, {
                     "attempt": attempt,
                     "target_only": target_only,
                     "finish_reason": choice.get("finish_reason"),
                     "usage": obj.get("usage", {}),
+                    "max_tokens": payload["max_tokens"],
                     "content": content,
                 }
-            except Exception as e:
-                last_err = e
-                if attempt <= self.retries:
-                    time.sleep(min(0.7 * attempt, 1.5))
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                last_err = TranscriptionResponseError("invalid transcription response")
+            except (OSError, HTTPException) as exc:
+                last_err = exc
+            if attempt <= self.retries:
+                print(f"[Vision retry] {cand['uid']} ({attempt}/{self.retries})", flush=True)
+                time.sleep(min(0.7 * attempt, 1.5))
 
+        scope = "target only" if target_only else "with context"
+        if isinstance(last_err, TranscriptionResponseError):
+            raise type(last_err)(f"{cand['uid']} ({scope}): {last_err}")
+        status = getattr(last_err, "code", None)
+        detail = f"HTTP {status}" if status is not None else type(last_err).__name__
         raise RuntimeError(
-            f"Stage 2 API or response failure for {cand['uid']} "
-            f"({'target only' if target_only else 'with context'}): {type(last_err).__name__}. "
+            f"Stage 2 API failure for {cand['uid']} ({scope}): {detail}. "
             "Check the API and retry. Completed candidate checkpoints are retained."
         )
 
@@ -419,7 +460,9 @@ def decide_candidate(original: str, t1: str, u1: bool, t2: str | None = None, u2
     return "REPLACE", chosen, "target_transcription_differs"
 
 
-def candidate_signature(cand: dict, target_path: Path, context_path: Path, model: str) -> str:
+def candidate_signature(
+    cand: dict, target_path: Path, context_path: Path, model: str, reasoning_effort: str = "",
+) -> str:
     obj = {
         "version": VERSION,
         "model": model,
@@ -429,6 +472,8 @@ def candidate_signature(cand: dict, target_path: Path, context_path: Path, model
         "target_sha256": sha256_bytes(target_path.read_bytes()),
         "context_sha256": sha256_bytes(context_path.read_bytes()),
     }
+    if reasoning_effort:
+        obj["reasoning_effort"] = reasoning_effort
     return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -442,7 +487,8 @@ def process_candidate(
 ) -> dict:
     uid = str(cand["uid"])
     cid = int(cand.get("candidate_id", idx))
-    checkpoint_dir = out_dir / "llm_raw"
+    cache_dir = os.getenv("NDLOCR_STAGE2_CACHE_DIR")
+    checkpoint_dir = Path(cache_dir) if cache_dir else out_dir / "llm_raw"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = checkpoint_dir / f"candidate_{cid:04d}_{uid}.json"
 
@@ -451,7 +497,7 @@ def process_candidate(
         raise RuntimeError(f"Stage 2 could not prepare images for {uid}: {prep_error}")
 
     assert target_path is not None and context_path is not None
-    signature = candidate_signature(cand, target_path, context_path, client.model)
+    signature = candidate_signature(cand, target_path, context_path, client.model, client.reasoning_effort)
 
     if checkpoint.exists():
         try:
@@ -471,7 +517,12 @@ def process_candidate(
 
     print(f"Vision {idx}/{total}  page {cand['page_number']}  {uid}", flush=True)
 
-    t1, u1, raw1 = client.transcribe_once(cand, target_path, context_path, target_only=False)
+    try:
+        t1, u1, raw1 = client.transcribe_once(cand, target_path, context_path, target_only=False)
+    except TranscriptionResponseError as exc:
+        print(f"[Vision retry] {exc}. Retrying with the target image only.", flush=True)
+        t1, u1 = "", True
+        raw1 = {"target_only": False, "response_failure": str(exc)}
     calls = [raw1]
     t2 = None
     u2 = None
@@ -479,7 +530,18 @@ def process_candidate(
     # Retry target-only when the first result is unreadable or looks like it may
     # have drifted into neighboring context.
     if u1 or (not u1 and suspicious_difference(str(cand["text"]), t1)):
-        t2, u2, raw2 = client.transcribe_once(cand, target_path, None, target_only=True)
+        try:
+            t2, u2, raw2 = client.transcribe_once(cand, target_path, None, target_only=True)
+        except TranscriptionTruncated as exc:
+            extended = min(2048, client.max_tokens * 2)
+            if extended <= client.max_tokens:
+                raise
+            calls.append({"target_only": True, "response_failure": str(exc)})
+            print(f"[Vision retry] {uid}: target only with {extended} output tokens.", flush=True)
+            t2, u2, raw2 = client.transcribe_once(cand, target_path, None, target_only=True, max_tokens=extended)
+            length = visible_len(str(cand["text"]))
+            if u1 and not u2 and not max(1, length * 0.55) <= visible_len(t2) <= max(10, length * 1.65):
+                raise TranscriptionResponseError(f"{uid}: target-only recovery returned an implausible length")
         calls.append(raw2)
 
     action, corrected, reason = decide_candidate(str(cand["text"]), t1, u1, t2, u2)
@@ -517,11 +579,12 @@ def process_candidate(
 
 
 def write_progress(out_dir: Path, total: int, decisions: list[dict]) -> None:
-    counts = {x: sum(d["action"] == x for d in decisions) for x in ("KEEP", "REPLACE", "UNREADABLE")}
+    counts = {action: sum(d["action"] == action for d in decisions) for action in ACTIONS}
     obj = {
         "version": VERSION,
         "candidates_total": total,
-        "candidates_done": len(decisions),
+        "candidates_done": len(decisions) - counts["UNRESOLVED"],
+        "unresolved_uids": [d["uid"] for d in decisions if d["action"] == "UNRESOLVED"],
         **counts,
     }
     (out_dir / "progress.json").write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -531,26 +594,17 @@ def write_outputs(out_dir: Path, stage1_json: Path, stage1_obj: dict, model: str
     by_uid = {d["uid"]: d for d in decisions}
     rows = []
     for c in stage1_obj["candidates"]:
-        d = dict(by_uid.get(c["uid"], {
-            "candidate_id": c.get("candidate_id"),
-            "uid": c["uid"],
-            "page_number": c["page_number"],
-            "original": c["text"],
-            "action": "UNREADABLE",
-            "corrected": "",
-            "reason": "missing_stage2_decision",
-            "transcription_context": "",
-            "transcription_target_only": "",
-            "target_file": "",
-            "context_file": "",
-            "vision_calls": [],
-        }))
+        d = dict(by_uid[c["uid"]])
         d["origins"] = c.get("origins") or []
         d["confidence"] = c.get("confidence")
         d["stage1_context_texts"] = c.get("context_texts") or []
         rows.append(d)
 
-    counts = {x: sum(r["action"] == x for r in rows) for x in ("KEEP", "REPLACE", "UNREADABLE")}
+    counts = {action: sum(r["action"] == action for r in rows) for action in ACTIONS}
+    unresolved = [
+        {"uid": row["uid"], "page": row["page_number"], "disposition": "original_ocr_retained"}
+        for row in rows if row["action"] == "UNRESOLVED"
+    ]
     payload = {
         "stage": "stage2_v2_target_transcription",
         "version": VERSION,
@@ -560,6 +614,7 @@ def write_outputs(out_dir: Path, stage1_json: Path, stage1_obj: dict, model: str
         "model": model,
         "candidate_count": len(rows),
         "counts": counts,
+        "unresolved": unresolved,
         "note": "One-target Vision transcription only. Source OCR JSON/TXT/PDF were not modified.",
         "decisions": rows,
         "replacements": [r for r in rows if r["action"] == "REPLACE"],
@@ -590,6 +645,7 @@ def write_outputs(out_dir: Path, stage1_json: Path, stage1_obj: dict, model: str
         f"KEEP: {counts['KEEP']}",
         f"REPLACE: {counts['REPLACE']}",
         f"UNREADABLE: {counts['UNREADABLE']}",
+        f"UNRESOLVED (original OCR retained): {counts['UNRESOLVED']}",
         "",
         payload["note"],
     ]
@@ -628,7 +684,7 @@ img{{max-width:420px;max-height:520px}}
 .keep{{color:#555}}
 </style></head><body>
 <h1>NDLOCR Repair - Stage 2 v2</h1>
-<p>KEEP={counts['KEEP']} / REPLACE={counts['REPLACE']} / UNREADABLE={counts['UNREADABLE']}</p>
+<p>KEEP={counts['KEEP']} / REPLACE={counts['REPLACE']} / UNREADABLE={counts['UNREADABLE']} / UNRESOLVED={counts['UNRESOLVED']}</p>
 <p>1候補=1 Vision判定。TARGET画像の転記結果をPythonで比較。元JSON/TXT/PDFは未変更。</p>
 <table><thead><tr>
 <th>ID</th><th>uid</th><th>page</th><th>action</th><th>OCR</th><th>corrected</th>
@@ -692,18 +748,29 @@ def process_one(stage1_json: Path, out_root: Path, cfg: dict) -> None:
 
     decisions = []
     total = len(candidates)
-    for i, c in enumerate(candidates, 1):
-        d = process_candidate(i, total, c, stage1_dir, out_dir, client)
-        decisions.append(d)
+    for i, candidate in enumerate(candidates, 1):
+        try:
+            decision = process_candidate(i, total, candidate, stage1_dir, out_dir, client)
+        except TranscriptionResponseError as exc:
+            print(f"[Vision unresolved] {exc}. Retaining the original OCR text.", flush=True)
+            decision = {
+                "candidate_id": int(candidate.get("candidate_id", i)),
+                "uid": candidate["uid"],
+                "page_number": candidate["page_number"],
+                "original": candidate["text"],
+                "action": "UNRESOLVED",
+                "corrected": "",
+                "reason": str(exc),
+                "vision_calls": [],
+            }
+        decisions.append(decision)
         write_progress(out_dir, total, decisions)
 
     write_outputs(out_dir, stage1_json, obj, client.model, decisions)
 
-    counts = {x: sum(d["action"] == x for d in decisions) for x in ("KEEP", "REPLACE", "UNREADABLE")}
     print("---")
-    print(f"KEEP={counts['KEEP']}")
-    print(f"REPLACE={counts['REPLACE']}")
-    print(f"UNREADABLE={counts['UNREADABLE']}")
+    for action in ACTIONS:
+        print(f"{action}={sum(d['action'] == action for d in decisions)}")
     print(f"output={out_dir}")
 
 
