@@ -221,9 +221,11 @@ def fingerprint(*parts: Any) -> str:
 
 
 def ocr_dependency_versions() -> dict[str, str]:
-    # These libraries affect the initial OCR XML, images or intermediate PDF.
+    # Track PDF/XML, OCR configuration, reading order and progress dependencies.
     # Use installed versions, not just the requirements file, to identify caches.
-    return {name: package_version(name) for name in ("pypdf", "Pillow", "lxml", "reportlab")}
+    return {name: package_version(name) for name in (
+        "pypdf", "Pillow", "lxml", "reportlab", "PyYAML", "networkx", "tqdm",
+    )}
 
 
 def ocr_cache_fingerprint(pdf_dpi: str, model_defs: Any, engine_hashes: dict[str, str],
@@ -299,7 +301,7 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
         )
     print(f"PDFium : {pdfium_versions}")
     dependency_versions = ocr_dependency_versions()
-    print("PDF deps: " + ", ".join(f"{name}={value}" for name, value in dependency_versions.items()))
+    print("OCR deps: " + ", ".join(f"{name}={value}" for name, value in dependency_versions.items()))
     providers = subprocess.check_output(
         [str(py), "-c", "import onnxruntime as o;print(','.join(o.get_available_providers()))"],
         text=True,

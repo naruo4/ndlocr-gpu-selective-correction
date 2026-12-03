@@ -2,10 +2,10 @@
 # Install this file for the pipeline and upstream OCR CLI in the same venv.
 numpy==2.2.2
 opencv-python-headless==4.11.0.86
-PyYAML==6.0.1
+PyYAML==6.0.4
 lxml==6.2.1
-networkx==3.3
-tqdm==4.66.4
+networkx==3.7
+tqdm==4.70.1
 pypdfium2==5.15.2
 pypdf==7.2.0
 reportlab==5.1.3

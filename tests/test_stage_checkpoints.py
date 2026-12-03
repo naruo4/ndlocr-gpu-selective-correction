@@ -42,8 +42,11 @@ class StageCheckpointTests(unittest.TestCase):
                     initial[first_difference:], changed[first_difference:],
                 )))
 
-    def test_pdf_dependency_updates_invalidate_ocr_and_downstream_caches(self):
-        dependencies = {"pypdf": "6.4.0", "Pillow": "12.3.0", "lxml": "5.4.0", "reportlab": "4.2.5"}
+    def test_dependency_updates_invalidate_ocr_and_downstream_caches(self):
+        dependencies = {
+            "pypdf": "7.2.0", "Pillow": "13.0.0", "lxml": "6.2.1", "reportlab": "5.1.3",
+            "PyYAML": "6.0.1", "networkx": "3.3", "tqdm": "4.66.4",
+        }
 
         def keys(versions):
             ocr_key = pipeline.ocr_cache_fingerprint("300", {}, {}, "5.15.2 159", versions)
@@ -61,7 +64,9 @@ class StageCheckpointTests(unittest.TestCase):
     def test_ocr_dependency_versions_reports_installed_versions(self):
         with patch.object(pipeline, "package_version", side_effect=lambda name: f"{name}-installed"):
             self.assertEqual(pipeline.ocr_dependency_versions(), {
-                name: f"{name}-installed" for name in ("pypdf", "Pillow", "lxml", "reportlab")
+                name: f"{name}-installed" for name in (
+                    "pypdf", "Pillow", "lxml", "reportlab", "PyYAML", "networkx", "tqdm",
+                )
             })
 
     def test_verified_ocr_is_reused_across_model_and_export_changes(self):
