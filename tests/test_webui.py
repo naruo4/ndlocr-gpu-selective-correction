@@ -48,9 +48,16 @@ class WebUIStorageTests(unittest.TestCase):
         self.assertEqual(settings, {
             "PDF_DPI": "300", "LLM_MODEL": "auto", "LLM_BASE_URL": "http://127.0.0.1:1234/v1",
         })
-        for url in ("http://192.168.1.2:1234/v1", "http://name@localhost/v1", "http://localhost:0/v1"):
+        for url in ("http://8.8.8.8:1234/v1", "http://169.254.169.254/v1", "http://laptop.lan/v1",
+                    "http://name@localhost/v1", "http://localhost:0/v1"):
             with self.subTest(url=url), self.assertRaises(RequestError):
                 processing_settings({"base_url": url})
+
+    def test_lm_studio_settings_allow_private_networks(self):
+        for url in ("http://192.168.122.209:1234/v1", "http://10.2.3.4:1234/v1",
+                    "http://172.31.1.2:1234/v1", "http://[fd12::2]:1234/v1", "http://[::1]:1234/v1"):
+            with self.subTest(url=url):
+                self.assertEqual(processing_settings({"base_url": url})["LLM_BASE_URL"], url)
 
     def test_external_mode_requires_consent_and_explicit_model(self):
         data = {"api_mode": "external", "base_url": "https://api.example.test/api/v1", "model": "org/vision"}

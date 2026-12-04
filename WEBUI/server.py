@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address, ip_network
 import json
 import mimetypes
 import os
@@ -23,6 +24,9 @@ TERMINAL = {"completed", "partial", "failed", "cancelled"}
 MAX_UPLOAD = 4 * 1024**3
 MAX_FILES = 100
 MAX_LOG = 48 * 1024
+PRIVATE_LM_NETWORKS = tuple(ip_network(network) for network in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
 
 
 WORK_COUNTERS = {
@@ -139,14 +143,17 @@ def processing_settings(values):
             if target.scheme != "https" or target.path.endswith(("/models", "/chat/completions")):
                 raise ValueError
         else:
-            if (target.scheme != "http" or target.hostname not in {"localhost", "127.0.0.1", "::1"}
-                    or target.path != "/v1"):
+            if target.scheme != "http" or target.path != "/v1" or "%" in target.hostname:
                 raise ValueError
-            host = "[::1]" if target.hostname == "::1" else "127.0.0.1"
+            host = "127.0.0.1" if target.hostname == "localhost" else target.hostname
+            address = ip_address(host)
+            if not address.is_loopback and not any(address in network for network in PRIVATE_LM_NETWORKS):
+                raise ValueError
+            host = f"[{address}]" if address.version == 6 else str(address)
             url = f"http://{host}:{80 if port is None else port}/v1"
     except (AttributeError, ValueError):
         message = ("外部APIのHTTPSベースURLを指定してください（例 https://api.example.com/v1）。"
-                   if external else "LM StudioのローカルURLを指定してください（例 http://127.0.0.1:1234/v1）。")
+                   if external else "LM StudioのローカルまたはプライベートIPのURLを指定してください（例 http://192.168.122.209:1234/v1）。")
         raise RequestError(400, message) from None
     return {"LLM_BASE_URL": url, "LLM_MODEL": model, "PDF_DPI": str(dpi)}
 

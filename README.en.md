@@ -147,7 +147,7 @@ Open [http://127.0.0.1:7861/](http://127.0.0.1:7861/) in your browser. If the po
 
 Jobs continue when the browser closes. Reopen the same URL to see job history and current status. **同じ設定で再実行** retries with the original settings and reuses available checkpoints. A cancellation requested during PDF generation and validation takes effect when processing for that PDF finishes.
 
-Uploaded PDFs and job history stay in `.webui/`. Intermediate data stays in `PIPELINE/work/`. Both directories can contain document text or images. Under **校正API・OCR・保存先の設定**, you can set the API base URL, model ID, and optional API key. LM Studio uses a loopback connection. To use an external OpenAI-compatible API, enter an HTTPS base URL and a vision-capable model ID, then confirm the data transfer. The external API receives OCR text and image crops around candidate lines. The UI keeps API keys out of job history and asks for them again when retrying.
+Uploaded PDFs and job history stay in `.webui/`. Intermediate data stays in `PIPELINE/work/`. Both directories can contain document text or images. Under **校正API・OCR・保存先の設定**, you can set the API base URL, model ID, and optional API key. If LM Studio runs on another machine or in a virtual machine, select **LM Studio（ローカル・LAN）** and enter a private IP address, for example `http://192.168.122.209:1234/v1`. OCR text and image crops around candidate lines are sent to the configured endpoint. To use an external OpenAI-compatible API, enter an HTTPS base URL and a vision-capable model ID, then confirm the data transfer. The external API receives OCR text and image crops around candidate lines. The UI keeps API keys out of job history and asks for them again when retrying.
 
 ## Supported PDFs and limitations
 
