@@ -17,10 +17,14 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from contextvars import ContextVar
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
+
+# A dedicated GUI worker sets this for its run. The CUI uses the default.
+RUN_CONTROL: ContextVar[Any | None] = ContextVar("run_control", default=None)
 
 VERSION = "full-pipeline-v1.4-pdfium"
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -99,16 +103,27 @@ def redact(text: str, key: str | None = None) -> str:
     return text.replace(key, "[redacted]") if key else text
 
 
+def notify_phase(phase: str, **details: Any) -> None:
+    if control := RUN_CONTROL.get():
+        control.phase(phase, **details)
+
+
+def notify_result(pdf: Path, report: dict[str, Any] | None = None, error: str = "") -> None:
+    if control := RUN_CONTROL.get():
+        control.result(pdf, report, error)
+
+
 def run_logged(cmd: list[str], log_path: Path, env: dict[str, str], cwd: Path | None = None) -> None:
     key = env.get("LLM_API_KEY", "")
     display = redact(" ".join(shlex_quote(x) for x in cmd), key)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"$ {display}", flush=True)
+    control = RUN_CONTROL.get()
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n[{now_iso()}] $ {display}\n")
         log.flush()
         proc = subprocess.Popen(
-            cmd,
+            control.child_command(cmd) if control else cmd,
             cwd=str(cwd) if cwd else None,
             env=env,
             stdout=subprocess.PIPE,
@@ -117,13 +132,15 @@ def run_logged(cmd: list[str], log_path: Path, env: dict[str, str], cwd: Path | 
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=control is not None,
+            pass_fds=control.child_fds if control else (),
         )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = redact(line, key)
-            print(line, end="", flush=True)
-            log.write(line)
-        rc = proc.wait()
+        with (control.watch_child(proc) if control else nullcontext()), proc.stdout:
+            for line in proc.stdout:
+                line = redact(line, key)
+                print(line, end="", flush=True)
+                log.write(line)
+            rc = proc.wait()
         log.write(f"[{now_iso()}] exit={rc}\n")
         log.flush()
     if rc != 0:
@@ -174,22 +191,23 @@ def verify_ndlocr_outputs(py: Path, input_pdf: Path, json_path: Path, text_pdf: 
         return {"ok": False, "reason": f"verification_error:{exc}"}
 
 
-def lm_models_document(url: str) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.getenv('LLM_API_KEY', 'lm-studio')}"})
+def lm_models_document(url: str, *, api_key=None, open_url=None) -> dict[str, Any]:
+    key = os.getenv("LLM_API_KEY", "lm-studio") if api_key is None else api_key
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
     try:
-        with urllib.request.urlopen(req, timeout=8) as response:
+        with (open_url or urllib.request.urlopen)(req, timeout=8) as response:
             data = json.load(response)
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise RuntimeError(redact(f"LM Studioのモデル一覧を取得できません: {url}: {exc}")) from None
+        raise RuntimeError(redact(f"モデル一覧を取得できません: {url}: {exc}", key)) from None
     if not isinstance(data, dict):
         raise RuntimeError(f"モデル一覧のレスポンス形式が不正です: {url}")
     return data
 
 
-def loaded_vision_model(base_url: str) -> str:
+def loaded_vision_models(base_url: str, *, api_key=None, open_url=None) -> set[str]:
     # /v1/models may include downloaded models that are not loaded.
     url = base_url.removesuffix("/v1") + "/api/v1/models"
-    models = lm_models_document(url).get("models")
+    models = lm_models_document(url, api_key=api_key, open_url=open_url).get("models")
     if not isinstance(models, list):
         raise RuntimeError("自動選択にはLM Studioの /api/v1/models が必要です。")
     ids = set()
@@ -199,20 +217,25 @@ def loaded_vision_model(base_url: str) -> str:
         for instance in model.get("loaded_instances") or []:
             if isinstance(instance, dict) and isinstance(instance.get("id"), str) and instance["id"]:
                 ids.add(instance["id"])
+    return ids
+
+
+def loaded_vision_model(base_url: str, *, api_key=None, open_url=None) -> str:
+    ids = loaded_vision_models(base_url, api_key=api_key, open_url=open_url)
     if not ids:
         raise RuntimeError("LM Studioで画像入力対応のモデルを1つロードしてください。")
     if len(ids) != 1:
-        raise RuntimeError(redact(f"画像対応モデルが複数ロードされています。使うモデルを1つだけ残してください: {', '.join(sorted(ids))}"))
+        raise RuntimeError(redact(f"画像対応モデルが複数ロードされています。使うモデルを1つだけ残してください: {', '.join(sorted(ids))}", api_key))
     return next(iter(ids))
 
 
-def lm_preflight(base_url: str, expected_model: str) -> str:
+def lm_preflight(base_url: str, expected_model: str, *, api_key=None, open_url=None) -> str:
     if expected_model == "auto":
-        return loaded_vision_model(base_url)
-    obj = lm_models_document(base_url + "/models")
+        return loaded_vision_model(base_url, api_key=api_key, open_url=open_url)
+    obj = lm_models_document(base_url + "/models", api_key=api_key, open_url=open_url)
     ids = {str(x["id"]) for x in obj.get("data", []) if isinstance(x, dict) and x.get("id")}
     if expected_model not in ids:
-        raise RuntimeError(redact(f"指定モデル {expected_model!r} がAPIにありません。available={sorted(ids)}"))
+        raise RuntimeError(redact(f"指定モデル {expected_model!r} がAPIにありません。available={sorted(ids)}", api_key))
     return expected_model
 
 
@@ -356,6 +379,10 @@ def wait_for_lm_handoff(base_url: str, expected: str) -> str:
     print(" NDLOCR GPU phase complete")
     print("=" * 68)
     print("NDLOCRプロセスは終了しており、NDLOCR側のGPUコンテキストは解放済みです。")
+    if control := RUN_CONTROL.get():
+        model = control.wait_for_lm(base_url, expected)
+        print(f"[OK] 校正API ready: {redact(model)}")
+        return model
     auto = bool_env("PIPELINE_ASSUME_LM_READY", False)
     interactive = sys.stdin.isatty() and not auto
 
@@ -691,6 +718,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
             "stage3_dir": str(integrated_stage3),
             "stages": state.get("stages", {}),
         }
+        notify_phase("validating", pdf=input_pdf)
         return record_completion(integrated_stage3, output_dir, stem, report, state_path, state, raw_txt)
 
     # Safe adoption of a previously completed manual Stage3 v1.1/v1.3 run.
@@ -709,6 +737,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
             "stage3_dir": str(legacy_stage3),
         }
         state["adopted_legacy_stage3"] = str(legacy_stage3)
+        notify_phase("validating", pdf=input_pdf)
         return record_completion(legacy_stage3, output_dir, stem, report, state_path, state)
 
     if not ocr or ocr.get("status") != "OK":
@@ -718,6 +747,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
     # Stage 0 - kept as an explicit audit stage. Stage1.4 intentionally contains
     # the same verified rule heuristics when forming its union; we do not alter
     # Stage1.4's accepted implementation just to pass a file between them.
+    notify_phase("stage0", pdf=input_pdf)
     print("\n=== Stage 0 ===")
     s0_dir = work_root / "STAGE0"
     cmd = [
@@ -731,6 +761,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
     state["stages"]["stage0"] = {"status": "OK", "at": now_iso(), "candidates": s0.get("candidate_count"), "dir": str(s0_dir)}
     atomic_json(state_path, state)
 
+    notify_phase("stage1", pdf=input_pdf)
     print("\n=== Stage 1.4 ===")
     s1_dir = work_root / "STAGE1" / stem
     cmd = [
@@ -774,6 +805,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
     }
     atomic_json(state_path, state)
 
+    notify_phase("stage2", pdf=input_pdf)
     print("\n=== Stage 2 v2.0 ===")
     s2_root = work_root / "STAGE2"
     s2_dir = s2_root / stem
@@ -804,6 +836,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
     }
     atomic_json(state_path, state)
 
+    notify_phase("stage3", pdf=input_pdf)
     print("\n=== Stage 3 v1.4 (PDFium) ===")
     s3_dir = work_root / "STAGE3" / stem
     # If a previous integrated attempt already completed Stage3, verify it against
@@ -840,6 +873,7 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
                 print(f"  log   : {logs / '40_stage3.log'}")
                 print("  Stage0-2 checkpointは保持されています。修正版Pipelineの再実行で再利用できます。")
             raise
+        notify_phase("validating", pdf=input_pdf)
         if not stage3_complete_for_input(s3_dir, input_pdf, input_hash):
             issues = stage3_verification_issues(s3_dir, input_pdf, input_hash)
             detail = "; ".join(issues) if issues else "unknown verification mismatch"
@@ -883,13 +917,13 @@ def find_inputs(base: Path, explicit: list[str]) -> list[Path]:
     return sorted(pdfs, key=natural_key)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NDLOCR full pipeline: INPUT PDF -> corrected JSON/TXT/searchable PDF")
     ap.add_argument("inputs", nargs="*", help="Explicit PDFs. Defaults to INPUT/*.pdf")
     ap.add_argument("--check", action="store_true", help="Check dependencies, models and actual CUDA sessions without contacting the LLM")
     ap.add_argument("--work-dir", type=Path, help="Directory for restartable intermediate files")
     ap.add_argument("--output-dir", type=Path, help="Directory for verified results")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     base = Path(os.getenv("NDLOCR_ROOT", str(APP_ROOT))).expanduser().resolve()
     pipeline_dir = base / "PIPELINE"
@@ -908,16 +942,19 @@ def main() -> int:
     print("=" * 68)
 
     print("\n[Preflight: NDLOCR phase]")
+    notify_phase("checking")
     pf = system_preflight(engine_root, pipeline_dir)
     pf.update(work_dir=work_dir, output_dir=output_dir)
     print(f"Python : {pf['python']}")
     print(f"CUDA   : {pf['providers']}")
     print("LM     : deferred until NDLOCR completes (model may stay unloaded now)")
     if args.check:
-        subprocess.run(
-            [pf["python"], str(pf["ocr"]), "--output", str(output_dir), "--device", "cuda", "--require-cuda", "--check-device"],
-            cwd=engine_root, env=cuda_env(), check=True,
-        )
+        command = [pf["python"], str(pf["ocr"]), "--output", str(output_dir),
+                   "--device", "cuda", "--require-cuda", "--check-device"]
+        if control := RUN_CONTROL.get():
+            run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
+        else:
+            subprocess.run(command, cwd=engine_root, env=cuda_env(), check=True)
         print("[OK] Dependencies, weights and all four CUDA model sessions verified")
         print("LM StudioはNDLOCR完了後のハンドオフ時に確認します。")
         return 0
@@ -940,6 +977,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
     needs_lm = False
     ready_inputs: list[tuple[Path, str, dict[str, Any] | None, bool]] = []
     for i, pdf in enumerate(inputs, 1):
+        notify_phase("ocr", pdf=pdf, current=i, total=len(inputs))
         print("\n" + "#" * 68)
         print(f"[NDLOCR {i}/{len(inputs)}] {pdf.name}")
         print("#" * 68)
@@ -959,6 +997,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
                     pf["settings"]["LLM_MODEL"] == "auto"
                     or not stage3_complete_for_input(stage3_dir, pdf, input_hash)
                 )
+            notify_phase("ocr_ready", pdf=pdf)
             ready_inputs.append((pdf, input_hash, ocr, needs_correction))
             needs_lm = needs_lm or needs_correction
         except KeyboardInterrupt:
@@ -966,6 +1005,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
             return 130
         except Exception as exc:
             phase_a_failures.append((str(pdf), redact(str(exc))))
+            notify_result(pdf, error=redact(str(exc)))
             print(f"[FAILED: NDLOCR] {pdf.name}: {redact(str(exc))}", file=sys.stderr)
 
     correction_pf = pf
@@ -982,6 +1022,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
     completed = 0
     partial = 0
     for i, (pdf, input_hash, ocr, needs_correction) in enumerate(ready_inputs, 1):
+        notify_phase("correcting", pdf=pdf, current=i, total=len(ready_inputs))
         print("\n" + "#" * 68)
         print(f"[PIPELINE {i}/{len(ready_inputs)}] {pdf.name}")
         print("#" * 68)
@@ -998,6 +1039,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
                         lock_directory(selected_output, locks)
                     print(f"[OUTPUT] 既存のファイルを保持し、別フォルダに出力します: {selected_output}")
                 report = process_one(pdf, base, pipeline_dir, {**job_preflight, "output_dir": selected_output}, input_hash)
+            notify_result(pdf, report=report)
             completed += 1
             if report.get("correction_status") == "PARTIAL":
                 partial += 1
@@ -1011,6 +1053,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
             return 130
         except Exception as exc:
             failures.append((pdf.name, redact(str(exc))))
+            notify_result(pdf, error=redact(str(exc)))
             print(f"\n[FAILED] {pdf.name}: {redact(str(exc))}", file=sys.stderr)
             # Save failure state if the job directory can be determined from hash.
             try:

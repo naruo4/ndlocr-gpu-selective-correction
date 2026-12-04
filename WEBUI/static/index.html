@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ja" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#fff">
+  <title>NDLOCR-Lite GPU + AI校正パイプライン　GUI版</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell header-content">
+      <div class="app-heading">
+        <h1>NDLOCR-Lite GPU + AI校正パイプライン　GUI版</h1>
+        <p class="app-version">v0.2.1-alpha ベース</p>
+      </div>
+      <div class="header-actions">
+        <div class="theme-switch" role="group" aria-label="表示テーマ">
+          <button id="theme-light" type="button" aria-pressed="true">ライト</button>
+          <button id="theme-dark" type="button" aria-pressed="false">ダーク</button>
+        </div>
+        <button id="check" type="button" class="secondary">GPU・動作環境を確認</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell layout">
+    <section aria-labelledby="input-title" class="panel">
+      <h2 id="input-title">PDFを処理</h2>
+      <form id="submit-job">
+        <label id="drop-area" class="drop-area">
+          <input id="pdf-files" type="file" accept=".pdf,application/pdf" multiple>
+          <strong>PDFを選択</strong>
+          <span>ドラッグ＆ドロップにも対応</span>
+        </label>
+        <ul id="file-list" class="file-list" hidden></ul>
+        <p class="hint">最大100件・1件4 GiB。<span id="local-ocr-hint">OCRを始める前に、LM Studioのモデルをアンロードしてください。</span></p>
+
+        <button id="start" type="submit" disabled>処理を開始</button>
+        <progress id="upload-progress" hidden></progress>
+        <p id="action-message" class="message" role="status" hidden></p>
+
+        <details id="api-settings" class="settings" open>
+          <summary>校正API・OCR・保存先の設定</summary>
+          <label>校正API
+            <select id="api-mode">
+              <option value="local">LM Studio（ローカル）</option>
+              <option value="external">外部のOpenAI互換API</option>
+            </select>
+          </label>
+          <label>APIのベースURL
+            <input id="base-url" type="url" value="http://127.0.0.1:1234/v1" required>
+          </label>
+          <label>モデルID
+            <input id="model" value="auto" maxlength="200" required>
+            <span id="model-hint" class="hint">auto はロード済みの画像入力対応モデルを1つ選びます。</span>
+          </label>
+          <label>APIキー（認証が必要な場合）
+            <input id="api-key" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
+            <span class="hint">このジョブで使用します。履歴には保存されません。</span>
+          </label>
+          <label id="external-consent" class="api-consent" hidden>
+            <input id="allow-external" type="checkbox">
+            <span>OCRで抽出した本文と校正候補の切り抜き画像を、指定した外部APIに送ることに同意します。</span>
+          </label>
+          <button type="button" id="check-lm" class="secondary">APIの接続を確認</button>
+          <p id="lm-status" role="status" class="hint" hidden></p>
+          <div class="field-row">
+            <label>OCR解像度（DPI）
+              <input id="dpi" type="number" min="72" max="600" value="300" required>
+            </label>
+            <label>OUTPUT内の保存フォルダ
+              <input id="output" placeholder="空欄で OUTPUT 直下" maxlength="175">
+            </label>
+          </div>
+        </details>
+      </form>
+    </section>
+
+    <section aria-labelledby="jobs-title" class="panel">
+      <div class="panel-heading">
+        <h2 id="jobs-title">ジョブ</h2>
+        <span id="connection" class="connection" role="status"></span>
+      </div>
+      <p id="empty" class="hint">PDF処理を開始すると、ここから進捗を確認できます。</p>
+      <div id="job-view" hidden>
+        <label for="job-select" class="hint">処理履歴</label>
+        <select id="job-select"></select>
+        <div class="current-job">
+          <p id="status" class="status" role="status"></p>
+          <p id="progress-label" class="hint"></p>
+          <progress id="check-progress" aria-label="動作環境の確認" hidden></progress>
+          <div id="workflow" hidden>
+            <div class="workflow-heading">
+              <span id="overall-label">全体の進捗</span>
+              <strong id="overall-percent"></strong>
+            </div>
+            <progress id="overall-progress" max="100" aria-labelledby="overall-label"></progress>
+            <p class="hint workflow-note">4工程を同じ重みで集計</p>
+            <ol id="workflow-steps" aria-label="処理工程"></ol>
+          </div>
+          <p id="job-message"></p>
+          <label id="retry-auth" class="retry-auth" hidden>
+            <span>再実行用のAPIキー</span>
+            <input id="retry-key" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
+            <span id="retry-endpoint" class="hint"></span>
+          </label>
+          <div class="controls">
+            <button type="button" id="resume" hidden>再開</button>
+            <button type="button" id="cancel" class="secondary" hidden>中断</button>
+            <button type="button" id="retry" class="secondary" hidden>同じ設定で再実行</button>
+          </div>
+        </div>
+        <ul id="results" class="results" aria-label="PDFごとの処理結果" hidden></ul>
+        <details id="logs" open>
+          <summary>処理ログ</summary>
+          <pre id="log"></pre>
+        </details>
+      </div>
+      <p class="hint footnote">ブラウザを閉じても処理は続きます。再度開くと状態を確認できます。</p>
+    </section>
+  </main>
+</body>
+</html>

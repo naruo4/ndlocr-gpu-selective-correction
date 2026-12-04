@@ -130,6 +130,25 @@ The default `OUTPUT/` contains `<name>_raw.txt`, `<name>_corrected.txt`, `<name>
 bash PIPELINE/run_ndlocr_pipeline.sh --work-dir "/path/to/work" --output-dir "/path/to/output" "/path/to/book.pdf"
 ```
 
+## Local web UI
+
+After setting up the Python environment and OCR engine above, run the following command from the repository root. The web UI uses the existing dependencies.
+
+```bash
+.venv/bin/python WEBUI/server.py
+```
+
+Open [http://127.0.0.1:7861/](http://127.0.0.1:7861/) in your browser. If the port is in use, specify another one, for example `--port 7862`, and open the URL printed in the terminal.
+
+1. Use **GPU・動作環境を確認** to check the Japanese font and all four CUDA model sessions.
+2. Unload the model in LM Studio. Select one or more PDFs and click **処理を開始**. The defaults are 300 DPI and `OUTPUT/`.
+3. When the job reaches **LM Studioの準備待ち**, load a vision-capable model in LM Studio and click **再開**. The default `auto` setting requires exactly one loaded vision-capable model.
+4. Open the outputs and validation report for each PDF. Unresolved lines retain the original OCR text.
+
+Jobs continue when the browser closes. Reopen the same URL to see job history and current status. **同じ設定で再実行** retries with the original settings and reuses available checkpoints. A cancellation requested during PDF generation and validation takes effect when processing for that PDF finishes.
+
+Uploaded PDFs and job history stay in `.webui/`. Intermediate data stays in `PIPELINE/work/`. Both directories can contain document text or images. Under **校正API・OCR・保存先の設定**, you can set the API base URL, model ID, and optional API key. LM Studio uses a loopback connection. To use an external OpenAI-compatible API, enter an HTTPS base URL and a vision-capable model ID, then confirm the data transfer. The external API receives OCR text and image crops around candidate lines. The UI keeps API keys out of job history and asks for them again when retrying.
+
 ## Supported PDFs and limitations
 
 - The primary target is scanned books and documents stored as image PDFs. PDFs with an existing invisible OCR text layer can also be processed if the layer can be removed safely or the background can be reconstructed from dominant page images.
