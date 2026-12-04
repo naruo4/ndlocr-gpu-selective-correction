@@ -44,13 +44,15 @@ Ubuntu・Linux MintまたはWSL2の一般ユーザーの端末で実行します
 
 ```bash
 sudo apt update
-sudo apt install -y git curl ca-certificates
+sudo apt install -y git curl ca-certificates fonts-noto-cjk
 cd ~
 git clone https://github.com/naruo4/ndlocr-gpu-selective-correction.git
 cd ndlocr-gpu-selective-correction
 ```
 
 WSL2ではLinux側のホームディレクトリ（`~`）への配置を推奨します。
+
+`fonts-noto-cjk` は日本語のPDFテキスト層の検索・検証に必要です。省略するとPDF出力の検証に失敗する場合があるため、WSL2を含むすべての導入環境で日本語フォントを用意してください。
 
 **Python 3.12が利用できる場合**（例：Ubuntu 24.04、Linux Mint 22.x）：
 

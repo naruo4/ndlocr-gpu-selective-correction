@@ -44,13 +44,15 @@ Run these commands as a regular user in Ubuntu, Linux Mint or WSL2 (adapt the pa
 
 ```bash
 sudo apt update
-sudo apt install -y git curl ca-certificates
+sudo apt install -y git curl ca-certificates fonts-noto-cjk
 cd ~
 git clone https://github.com/naruo4/ndlocr-gpu-selective-correction.git
 cd ndlocr-gpu-selective-correction
 ```
 
 For WSL2, keeping the repository in your Linux home directory (`~`) is recommended.
+
+`fonts-noto-cjk` is required for Japanese PDF text-layer search and validation. Omitting Japanese fonts can cause PDF output validation to fail, so ensure Japanese fonts are installed on all target systems, including WSL2.
 
 **If Python 3.12 is available from your distribution** (e.g. Ubuntu 24.04, Linux Mint 22.x):
 
