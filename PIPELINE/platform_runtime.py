@@ -1,12 +1,12 @@
 """Operating-system boundary for the pipeline and Web UI.
 
-Linux and WSL2 share the process and lock implementation. Windows CUDA DLL
-configuration runs only in the dedicated OCR child process.
+Linux and WSL2 share the POSIX process and lock implementation. Windows CUI
+management is separate from CUDA DLL configuration in the OCR child.
 """
 
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import runpy
 import shlex
 import shutil
@@ -142,11 +142,17 @@ def run_windows_cuda_ocr(args: list[str]) -> int:
 def try_file_lock(path: Path):
     """Yield a lock token, or None if another process holds the lock.
 
-    The token is borrowed. The context owns its descriptor, and processes
-    started with the token own inherited descriptors to the same open file
-    description. Closing the parent's descriptor leaves the lock held until
-    the last inherited descriptor closes, including after an abnormal exit.
+    The token is borrowed. On POSIX, subprocesses started with the token
+    inherit the same open file description. On Windows, the CUI owns the
+    byte-range lock while it runs and contains its stages in a Job Object.
     """
+    if sys.platform == "win32":
+        from windows_cui_runtime import try_file_lock as windows_lock
+
+        with windows_lock(path) as token:
+            yield token
+        return
+
     import fcntl
 
     with path.open("a") as stream:
@@ -182,8 +188,37 @@ def start_logged_process(command, *, cwd, env, own_process_group, lock_token):
     )
 
 
+@contextmanager
+def logged_process(command, *, cwd, env, own_process_group, lock_token):
+    if sys.platform == "win32" and not own_process_group:
+        from windows_cui_runtime import logged_process as windows_process
+
+        with windows_process(command, cwd=cwd, env=env, encoding=LOG_ENCODING, errors=LOG_ERRORS) as child:
+            yield child
+        return
+
+    proc = start_logged_process(command, cwd=cwd, env=env,
+                                own_process_group=own_process_group, lock_token=lock_token)
+    with proc.stdout:
+        yield proc, proc.stdout
+
+
 def wait_for_exit(proc):
+    if sys.platform == "win32":
+        while True:
+            try:
+                return proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                continue
     return proc.wait()
+
+
+def protect_publication():
+    if sys.platform == "win32":
+        from windows_cui_runtime import defer_interrupt
+
+        return defer_interrupt()
+    return nullcontext()
 
 
 @contextmanager
@@ -231,6 +266,12 @@ def format_command(command) -> str:
 
 
 def check_japanese_font():
+    if sys.platform == "win32":
+        from windows_cui_runtime import check_japanese_font as windows_check_font
+
+        windows_check_font()
+        return
+
     fontconfig = shutil.which("fc-match")
     if not fontconfig:
         raise RuntimeError("日本語フォントの確認に必要な fc-match がありません。")
@@ -249,7 +290,35 @@ def read_log_tail(path: Path, max_bytes: int) -> tuple[int, bytes]:
         return offset, stream.read(max_bytes)
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def is_redirected_path(path: Path) -> bool:
+    return path.is_symlink() or (sys.platform == "win32" and path.is_junction())
+
+
+def check_managed_path(root: Path, path: Path) -> None:
+    if sys.platform == "win32":
+        current = root
+        for name in path.relative_to(root).parts:
+            current /= name
+            if is_redirected_path(current):
+                raise FileExistsError(f"Managed path is a symlink or junction: {current}")
+
+
+def check_input_name(path: Path) -> None:
+    if sys.platform == "win32":
+        stem = path.stem
+        if (not stem or stem.endswith((" ", ".")) or PureWindowsPath(stem).is_reserved()
+                or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in stem)):
+            raise ValueError(f"Cannot use this PDF filename for Windows output: {path.name}")
+
+
+def publish_new_file(staging: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        staging.rename(target)  # Windows rename does not replace an existing destination.
+    else:
+        staging.replace(target)
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, new_file: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -257,7 +326,10 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        if new_file:
+            publish_new_file(Path(tmp), path)
+        else:
+            os.replace(tmp, path)
     except Exception:
         with suppress(FileNotFoundError):
             os.unlink(tmp)

@@ -1,0 +1,10 @@
+# Save as pipeline_config.windows.toml or pass --config PATH.
+# An environment variable takes precedence over the corresponding setting.
+LLM_BASE_URL = "http://127.0.0.1:1234/v1"
+LLM_MODEL = "auto"
+LLM_REASONING_EFFORT = "none"
+PDF_DPI = 300
+
+# Set LLM_API_KEY in the PowerShell environment if the API requires it.
+# ENGINE_ROOT = 'C:\NDLOCR\engine'
+# PIPELINE_ASSUME_LM_READY = true

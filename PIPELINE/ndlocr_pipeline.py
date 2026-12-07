@@ -64,9 +64,9 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def atomic_json(path: Path, obj: Any) -> None:
+def atomic_json(path: Path, obj: Any, *, new_file: bool = False) -> None:
     data = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    runtime.atomic_write_bytes(path, data)
+    runtime.atomic_write_bytes(path, data, new_file=new_file)
 
 
 def load_json(path: Path) -> Any:
@@ -105,18 +105,18 @@ def run_logged(cmd: list[str], log_path: Path, env: dict[str, str], cwd: Path | 
     key = env.get("LLM_API_KEY", "")
     display = redact(runtime.format_command(cmd), key)
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime.check_managed_path(log_path.parent, log_path)
     print(f"$ {display}", flush=True)
     control = RUN_CONTROL.get()
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n[{now_iso()}] $ {display}\n")
         log.flush()
-        proc = runtime.start_logged_process(
+        with runtime.logged_process(
             control.child_command(cmd) if control else cmd, cwd=cwd, env=env,
             own_process_group=control is not None,
             lock_token=control.lock_token if control else None,
-        )
-        with (control.watch_child(proc) if control else nullcontext()), proc.stdout:
-            for line in proc.stdout:
+        ) as (proc, lines), (control.watch_child(proc) if control else nullcontext()):
+            for line in lines:
                 line = redact(line, key)
                 print(line, end="", flush=True)
                 log.write(line)
@@ -267,6 +267,18 @@ def bind_ocr_result(preflight: dict[str, Any], ocr: dict[str, Any]) -> dict[str,
     }
 
 
+def processing_settings() -> dict[str, str]:
+    settings = {name: os.getenv(name, default) for name, default in PROCESSING_DEFAULTS.items()}
+    settings["LLM_MODEL"] = settings["LLM_MODEL"].strip() or LLM_MODEL_DEFAULT
+    settings["LLM_BASE_URL"] = settings["LLM_BASE_URL"].rstrip("/")
+    url = urllib.parse.urlsplit(settings["LLM_BASE_URL"])
+    if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None or url.query or url.fragment:
+        raise ValueError("LLM_BASE_URL must be an HTTP(S) API base URL without credentials, query or fragment.")
+    if url.path.endswith(("/chat/completions", "/models")):
+        raise ValueError("LLM_BASE_URL must end at the API base, for example http://127.0.0.1:1234/v1.")
+    return settings
+
+
 def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
     py = sys.executable
     ocr = engine_root / "src/ocr.py"
@@ -308,14 +320,7 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
 
     model_defs = verify_engine_models(ocr)
 
-    settings = {name: os.getenv(name, default) for name, default in PROCESSING_DEFAULTS.items()}
-    settings["LLM_MODEL"] = settings["LLM_MODEL"].strip() or LLM_MODEL_DEFAULT
-    settings["LLM_BASE_URL"] = settings["LLM_BASE_URL"].rstrip("/")
-    url = urllib.parse.urlsplit(settings["LLM_BASE_URL"])
-    if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None or url.query or url.fragment:
-        raise ValueError("LLM_BASE_URL must be an HTTP(S) API base URL without credentials, query or fragment.")
-    if url.path.endswith(("/chat/completions", "/models")):
-        raise ValueError("LLM_BASE_URL must end at the API base, for example http://127.0.0.1:1234/v1.")
+    settings = processing_settings()
     engine_files = [
         *ocr.parent.glob("*.py"),
         *(ocr.parent / "config").glob("*"),
@@ -392,6 +397,7 @@ def job_key(input_pdf: Path, input_hash: str, fingerprint: str) -> str:
 def select_job_output_dir(output_dir: Path, stem: str, key: str) -> Path:
     """Choose a stable directory without replacing another run's files."""
     report_path = output_dir / f"{stem}_pipeline_report.json"
+    runtime.check_managed_path(output_dir, report_path)
     report = read_json_maybe(report_path)
     if report and report.get("job_key") == key:
         return output_dir
@@ -399,21 +405,26 @@ def select_job_output_dir(output_dir: Path, stem: str, key: str) -> Path:
     separate = output_dir / f"{stem}__{key[:12]}"
     suffixes = ("_raw.txt", "_corrected.json", "_corrected.txt", "_corrected.pdf", "_validation_report.txt")
     occupied = report_path.exists() or any((output_dir / f"{stem}{suffix}").exists() for suffix in suffixes)
-    if separate.is_symlink():
-        raise FileExistsError(f"The run output directory is a symlink: {separate}")
+    if runtime.is_redirected_path(separate):
+        raise FileExistsError(f"The run output directory is a symlink or junction: {separate}")
     return separate if occupied or separate.exists() else output_dir
 
 
 def lock_directory(directory: Path, locks: ExitStack) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    token = locks.enter_context(runtime.try_file_lock(directory / ".ndlocr.lock"))
+    lock_path = directory / ".ndlocr.lock"
+    runtime.check_managed_path(directory, lock_path)
+    token = locks.enter_context(runtime.try_file_lock(lock_path))
     if token is None:
         raise RuntimeError(f"別のパイプラインが使用中です: {directory}")
 
 
 def processing_cache_dir(preflight: dict[str, Any], stage: str, input_pdf: Path, input_hash: str) -> Path:
     key = job_key(input_pdf, input_hash, preflight[f"{stage}_fingerprint"])
-    return preflight["work_dir"] / ".cache" / stage / key
+    work_dir = preflight["work_dir"]
+    cache_dir = work_dir / ".cache" / stage / key
+    runtime.check_managed_path(work_dir, cache_dir)
+    return cache_dir
 
 
 def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, Any]) -> dict[str, Any]:
@@ -422,10 +433,15 @@ def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, An
     stem = input_pdf.stem
     state_path = work_root / "checkpoint.json"
     out = work_root / "NDLOCR" / "output"
+    runtime.check_managed_path(work_root, state_path)
+    runtime.check_managed_path(work_root, out)
+    runtime.check_managed_path(work_root, work_root / "logs")
     ndl_json = out / f"{stem}.json"
     ndl_text_pdf = out / f"{stem}_text.pdf"
     raw_txt = out / f"{stem}.txt"
     artifacts = {"json": ndl_json, "searchable_pdf": ndl_text_pdf, "raw_txt": raw_txt}
+    for path in artifacts.values():
+        runtime.check_managed_path(out, path)
     previous = read_json_maybe(state_path) or {}
     if (
         previous.get("status") == "OK"
@@ -459,7 +475,9 @@ def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, An
             raise RuntimeError(f"Input PDF changed while OCR was running: {input_pdf}")
         out.mkdir(exist_ok=True)
         for path in staging.iterdir():
-            path.replace(out / path.name)
+            target = out / path.name
+            runtime.check_managed_path(out, target)
+            path.replace(target)
 
     checkpoint = {
         "status": "OK", "at": now_iso(), "input_sha256": input_hash, "verification": check,
@@ -553,7 +571,7 @@ def atomic_publish(src: Path, dst: Path) -> None:
         shutil.copy2(src, tmp)
         if sha256_file(src) != sha256_file(Path(tmp)):
             raise RuntimeError(f"copy hash mismatch: {src} -> {dst}")
-        os.replace(tmp, dst)
+        runtime.publish_new_file(Path(tmp), dst)
     except Exception:
         try:
             os.unlink(tmp)
@@ -574,6 +592,8 @@ def publish_stage3(stage3_dir: Path, output_dir: Path, stem: str, report: dict[s
     pairs = [(src_json, dst_json), (src_txt, dst_txt), (src_pdf, dst_pdf), (src_validation, dst_validation)]
     if raw_txt is not None:
         pairs.append((raw_txt, output_dir / f"{stem}_raw.txt"))
+    for _, dest in pairs:
+        runtime.check_managed_path(output_dir, dest)
     precheck_publish(pairs)
     for src, dst in pairs:
         atomic_publish(src, dst)
@@ -607,12 +627,13 @@ def record_completion(
         unresolved = stage2.get("unresolved", [])
         report["correction_status"] = "PARTIAL" if unresolved else "COMPLETE"
         report["unresolved"] = unresolved
-    publish_stage3(stage3_dir, output_dir, stem, report, raw_txt)
-    report_path = output_dir / f"{stem}_pipeline_report.json"
-    if not report_path.exists():
-        atomic_json(report_path, report)
-    state.update(status="COMPLETE", completed_at=now_iso(), outputs=report["outputs"])
-    atomic_json(state_path, state)
+    with runtime.protect_publication():
+        publish_stage3(stage3_dir, output_dir, stem, report, raw_txt)
+        report_path = output_dir / f"{stem}_pipeline_report.json"
+        if not report_path.exists():
+            atomic_json(report_path, report, new_file=True)
+        state.update(status="COMPLETE", completed_at=now_iso(), outputs=report["outputs"])
+        atomic_json(state_path, state)
     return report
 
 
@@ -623,11 +644,16 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
     if input_hash != expected_hash:
         raise RuntimeError(f"Input PDF changed after the OCR phase: {input_pdf}")
     key = job_key(input_pdf, input_hash, preflight["fingerprint"])
-    work_root = preflight["work_dir"] / key
+    work_dir = preflight["work_dir"]
+    work_root = work_dir / key
     logs = work_root / "logs"
     state_path = work_root / "pipeline_state.json"
+    for path in (state_path, logs, work_root / "STAGE0", work_root / "STAGE1" / stem,
+                 work_root / "STAGE2" / stem, work_root / "STAGE3" / stem):
+        runtime.check_managed_path(work_dir, path)
     output_dir = preflight["output_dir"]
     report_path = output_dir / f"{stem}_pipeline_report.json"
+    runtime.check_managed_path(output_dir, report_path)
     if report_path.exists():
         old = read_json_maybe(report_path)
         if not old or old.get("job_key") != key:
@@ -795,72 +821,73 @@ def process_one(input_pdf: Path, base: Path, pipeline_dir: Path, preflight: dict
     }
     atomic_json(state_path, state)
 
-    notify_phase("stage3", pdf=input_pdf)
-    print("\n=== Stage 3 v1.4 (PDFium) ===")
-    s3_dir = work_root / "STAGE3" / stem
-    # If a previous integrated attempt already completed Stage3, verify it against
-    # the exact INPUT hash and skip calling Stage3 again (Stage3 intentionally refuses
-    # to overwrite a completed corrected PDF).
-    if stage3_complete_for_input(s3_dir, input_pdf, input_hash):
-        print(f"[RESUME] verified completed Stage3: {s3_dir}")
-    else:
-        if (s3_dir / f"{stem}_corrected.pdf").exists():
-            raise RuntimeError(
-                f"Stage3 corrected PDF exists but could not be verified for this input: {s3_dir}. "
-                "Safety stop; work directory is not modified."
-            )
-        cmd = [
-            str(py), str(stage3), str(s2_dir),
-            "--stage2-root", str(s2_root),
-            "--stage3-root", str(s3_dir.parent),
-            "--source-json", str(ndl_json),
-            "--source-pdf", str(input_pdf),
-            "--output-dir", str(s3_dir),
-            "--mode", "all",
-            "--dominant-image-coverage", settings["STAGE3_DOMINANT_IMAGE_COVERAGE"],
-            "--visual-sample-dpi", settings["STAGE3_VISUAL_SAMPLE_DPI"],
-        ]
-        try:
-            run_logged(cmd, logs / "40_stage3.log", os.environ.copy())
-        except subprocess.CalledProcessError as exc:
-            pv_failed = read_json_maybe(s3_dir / "pdf_validation.json") or {}
-            if exc.returncode == 3 and pv_failed.get("status") == "FAILED":
-                print("\n[Stage3 PDF validation FAILED]")
-                for err in pv_failed.get("errors", []):
-                    print(f"  - {err}")
-                print(f"  report: {s3_dir / 'pdf_validation.json'}")
-                print(f"  log   : {logs / '40_stage3.log'}")
-                print("  Stage0-2 checkpointは保持されています。修正版Pipelineの再実行で再利用できます。")
-            raise
-        notify_phase("validating", pdf=input_pdf)
-        if not stage3_complete_for_input(s3_dir, input_pdf, input_hash):
-            issues = stage3_verification_issues(s3_dir, input_pdf, input_hash)
-            detail = "; ".join(issues) if issues else "unknown verification mismatch"
-            raise RuntimeError(f"Stage3 finished but final validation could not be verified: {detail}")
+    with runtime.protect_publication():
+        notify_phase("stage3", pdf=input_pdf)
+        print("\n=== Stage 3 v1.4 (PDFium) ===")
+        s3_dir = work_root / "STAGE3" / stem
+        # If a previous integrated attempt already completed Stage3, verify it against
+        # the exact INPUT hash and skip calling Stage3 again (Stage3 intentionally refuses
+        # to overwrite a completed corrected PDF).
+        if stage3_complete_for_input(s3_dir, input_pdf, input_hash):
+            print(f"[RESUME] verified completed Stage3: {s3_dir}")
+        else:
+            if (s3_dir / f"{stem}_corrected.pdf").exists():
+                raise RuntimeError(
+                    f"Stage3 corrected PDF exists but could not be verified for this input: {s3_dir}. "
+                    "Safety stop; work directory is not modified."
+                )
+            cmd = [
+                str(py), str(stage3), str(s2_dir),
+                "--stage2-root", str(s2_root),
+                "--stage3-root", str(s3_dir.parent),
+                "--source-json", str(ndl_json),
+                "--source-pdf", str(input_pdf),
+                "--output-dir", str(s3_dir),
+                "--mode", "all",
+                "--dominant-image-coverage", settings["STAGE3_DOMINANT_IMAGE_COVERAGE"],
+                "--visual-sample-dpi", settings["STAGE3_VISUAL_SAMPLE_DPI"],
+            ]
+            try:
+                run_logged(cmd, logs / "40_stage3.log", os.environ.copy())
+            except subprocess.CalledProcessError as exc:
+                pv_failed = read_json_maybe(s3_dir / "pdf_validation.json") or {}
+                if exc.returncode == 3 and pv_failed.get("status") == "FAILED":
+                    print("\n[Stage3 PDF validation FAILED]")
+                    for err in pv_failed.get("errors", []):
+                        print(f"  - {err}")
+                    print(f"  report: {s3_dir / 'pdf_validation.json'}")
+                    print(f"  log   : {logs / '40_stage3.log'}")
+                    print("  Stage0-2 checkpointは保持されています。修正版Pipelineの再実行で再利用できます。")
+                raise
+            notify_phase("validating", pdf=input_pdf)
+            if not stage3_complete_for_input(s3_dir, input_pdf, input_hash):
+                issues = stage3_verification_issues(s3_dir, input_pdf, input_hash)
+                detail = "; ".join(issues) if issues else "unknown verification mismatch"
+                raise RuntimeError(f"Stage3 finished but final validation could not be verified: {detail}")
 
-    if sha256_file(input_pdf) != input_hash:
-        raise RuntimeError(f"Input PDF changed during correction: {input_pdf}")
-    pv = read_json_maybe(s3_dir / "pdf_validation.json") or {}
-    state["stages"]["stage3_v1_4"] = {
-        "status": "OK", "at": now_iso(), "dir": str(s3_dir),
-        "replacement_search": f"{pv.get('replacement_search_hits')}/{pv.get('replacement_search_total')}",
-        "full_line_search": f"{pv.get('full_line_search_hits')}/{pv.get('full_line_search_total')}",
-    }
-    atomic_json(state_path, state)
+        if sha256_file(input_pdf) != input_hash:
+            raise RuntimeError(f"Input PDF changed during correction: {input_pdf}")
+        pv = read_json_maybe(s3_dir / "pdf_validation.json") or {}
+        state["stages"]["stage3_v1_4"] = {
+            "status": "OK", "at": now_iso(), "dir": str(s3_dir),
+            "replacement_search": f"{pv.get('replacement_search_hits')}/{pv.get('replacement_search_total')}",
+            "full_line_search": f"{pv.get('full_line_search_hits')}/{pv.get('full_line_search_total')}",
+        }
+        atomic_json(state_path, state)
 
-    report = {
-        "pipeline_version": VERSION,
-        "status": "COMPLETE",
-        "input_pdf": str(input_pdf),
-        "input_sha256": input_hash,
-        "job_key": key,
-        "fingerprint": preflight["fingerprint"],
-        "work_root": str(work_root),
-        "completed_at": now_iso(),
-        "llm_model": settings["LLM_MODEL"],
-        "stages": state["stages"],
-    }
-    return record_completion(s3_dir, output_dir, stem, report, state_path, state, raw_txt)
+        report = {
+            "pipeline_version": VERSION,
+            "status": "COMPLETE",
+            "input_pdf": str(input_pdf),
+            "input_sha256": input_hash,
+            "job_key": key,
+            "fingerprint": preflight["fingerprint"],
+            "work_root": str(work_root),
+            "completed_at": now_iso(),
+            "llm_model": settings["LLM_MODEL"],
+            "stages": state["stages"],
+        }
+        return record_completion(s3_dir, output_dir, stem, report, state_path, state, raw_txt)
 
 
 def find_inputs(base: Path, explicit: list[str]) -> list[Path]:
@@ -902,6 +929,9 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n[Preflight: NDLOCR phase]")
     notify_phase("checking")
+    if sys.platform == "win32":
+        runtime.check_japanese_font()
+        print("[OK] 日本語フォントを確認しました。")
     pf = system_preflight(engine_root, pipeline_dir)
     pf.update(work_dir=work_dir, output_dir=output_dir)
     print(f"Python : {pf['python']}")
@@ -912,6 +942,11 @@ def main(argv: list[str] | None = None) -> int:
         command = runtime.cuda_ocr_command(pf["python"], pf["ocr"], ocr_args)
         if control := RUN_CONTROL.get():
             run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
+        elif sys.platform == "win32":
+            with ExitStack() as locks:
+                for directory in sorted({work_dir, output_dir}):
+                    lock_directory(directory, locks)
+                run_logged(command, work_dir / "cuda-check.log", cuda_env(), cwd=engine_root)
         else:
             runtime.run_checked(command, cwd=engine_root, env=cuda_env())
         print("[OK] Dependencies, weights and all four CUDA model sessions verified")
@@ -922,6 +957,9 @@ def main(argv: list[str] | None = None) -> int:
     if not inputs:
         print("\nINPUTにPDFがありません。")
         return 0
+
+    for pdf in inputs:
+        runtime.check_input_name(pdf)
 
     with ExitStack() as locks:
         for directory in sorted({work_dir, output_dir}):
@@ -952,6 +990,7 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
                 bound = bind_ocr_result(pf, ocr)
                 key = job_key(pdf, input_hash, bound["fingerprint"])
                 stage3_dir = pf["work_dir"] / key / "STAGE3" / pdf.stem
+                runtime.check_managed_path(pf["work_dir"], stage3_dir)
                 needs_correction = (
                     pf["settings"]["LLM_MODEL"] == "auto"
                     or not stage3_complete_for_input(stage3_dir, pdf, input_hash)
@@ -1042,12 +1081,16 @@ def run_jobs(inputs: list[Path], base: Path, pipeline_dir: Path, pf: dict[str, A
     return 0
 
 
-if __name__ == "__main__":
+def cli(argv: list[str] | None = None) -> int:
     try:
-        raise SystemExit(main())
+        return main(argv)
     except KeyboardInterrupt:
         print("中断しました。中間データは保持されています。", file=sys.stderr)
-        raise SystemExit(130) from None
+        return 130
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: {redact(str(exc))}", file=sys.stderr)
-        raise SystemExit(1) from None
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

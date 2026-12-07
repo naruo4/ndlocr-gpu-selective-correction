@@ -5,6 +5,7 @@
 /OUTPUT/
 /PIPELINE/work/
 /PIPELINE/pipeline_config.env
+/PIPELINE/pipeline_config.windows.toml
 /.pytest_cache/
 __pycache__/
 *.py[cod]
