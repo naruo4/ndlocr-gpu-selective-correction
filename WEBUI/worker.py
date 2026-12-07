@@ -1,13 +1,8 @@
 """Run one pipeline invocation independently of HTTP requests."""
 
 import contextlib
-import os
 from pathlib import Path
-import shutil
-import signal
-import subprocess
 import sys
-import threading
 import time
 
 from api_transport import opener
@@ -15,6 +10,7 @@ from api_transport import opener
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "PIPELINE"))
 import ndlocr_pipeline as pipeline
+import platform_runtime as runtime
 from pipeline_console import PipelineConsole
 
 
@@ -30,8 +26,8 @@ WORKFLOW_PHASE = {"ocr": 0, "stage0": 1, "stage1": 1, "stage2": 2, "stage3": 3, 
 
 
 class RunControl:
-    def __init__(self, directory, lock_fd=None):
-        self.child_fds = (lock_fd,) if lock_fd is not None else ()
+    def __init__(self, directory, lock_token=None):
+        self.lock_token = lock_token
         self.state_file = directory / "state.json"
         self.state = pipeline.load_json(self.state_file)
         self.cancel = directory / "cancel"
@@ -116,52 +112,18 @@ class RunControl:
         if self.state["status"] == "stage3":
             yield
             return
-        finished = threading.Event()
-        interrupted = threading.Event()
-
-        def monitor():
-            while not finished.wait(0.2):
-                if self.cancel.exists():
-                    interrupted.set()
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGINT)
-                    if not finished.wait(5):
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signal.SIGKILL)
-                    return
-
-        thread = threading.Thread(target=monitor, daemon=True)
-        thread.start()
-        try:
+        with runtime.watch_process_group(proc, self.cancel.exists):
             yield
-        finally:
-            finished.set()
-            thread.join()
-            if proc.poll() is None or interrupted.is_set():
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-        if interrupted.is_set():
-            raise KeyboardInterrupt
 
 
-def check_font():
-    fontconfig = shutil.which("fc-match")
-    if not fontconfig:
-        raise RuntimeError("日本語フォントの確認に必要な fc-match がありません。")
-    languages = subprocess.check_output([fontconfig, "-f", "%{lang}", ":lang=ja"], text=True)
-    if "ja" not in languages.split("|"):
-        raise RuntimeError("日本語フォントが見つかりません。fonts-noto-cjk を導入してください。")
-    print("[OK] 日本語フォントを確認しました。")
-
-
-def run(directory, lock_fd):
-    control = RunControl(directory, lock_fd)
+def run(directory, lock_token):
+    control = RunControl(directory, lock_token)
     token = pipeline.RUN_CONTROL.set(control)
     try:
         job = pipeline.load_json(directory / "job.json")
         control.phase("checking")
-        check_font()
+        runtime.check_japanese_font()
+        print("[OK] 日本語フォントを確認しました。")
         args = ["--work-dir", str(ROOT / "PIPELINE/work"), "--output-dir", job["output"]]
         args += ["--check"] if job["check"] else ["--", *job["inputs"]]
         code = pipeline.main(args)
@@ -186,8 +148,6 @@ def run(directory, lock_fd):
 
 
 if __name__ == "__main__":
-    # The inherited descriptor holds the GPU lock until this worker exits.
-    lock_fd = int(sys.argv[2])
-    os.fstat(lock_fd)
+    lock_token = runtime.inherited_lock_token(sys.argv[2])
     sys.stdout = PipelineConsole(sys.stdout)
-    run(Path(sys.argv[1]), lock_fd)
+    run(Path(sys.argv[1]), lock_token)

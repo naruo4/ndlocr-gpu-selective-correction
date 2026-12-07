@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import os
 import re
 import runpy
 import shutil
-import site
 import subprocess
 import sys
 import tempfile
@@ -22,6 +20,9 @@ from contextvars import ContextVar
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
+
+import platform_runtime as runtime
+from platform_runtime import cuda_env
 
 # A dedicated GUI worker sets this for its run. The CUI uses the default.
 RUN_CONTROL: ContextVar[Any | None] = ContextVar("run_control", default=None)
@@ -64,21 +65,8 @@ def sha256_file(path: Path) -> str:
 
 
 def atomic_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
+    runtime.atomic_write_bytes(path, data)
 
 
 def load_json(path: Path) -> Any:
@@ -115,41 +103,28 @@ def notify_result(pdf: Path, report: dict[str, Any] | None = None, error: str = 
 
 def run_logged(cmd: list[str], log_path: Path, env: dict[str, str], cwd: Path | None = None) -> None:
     key = env.get("LLM_API_KEY", "")
-    display = redact(" ".join(shlex_quote(x) for x in cmd), key)
+    display = redact(runtime.format_command(cmd), key)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"$ {display}", flush=True)
     control = RUN_CONTROL.get()
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n[{now_iso()}] $ {display}\n")
         log.flush()
-        proc = subprocess.Popen(
-            control.child_command(cmd) if control else cmd,
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=control is not None,
-            pass_fds=control.child_fds if control else (),
+        proc = runtime.start_logged_process(
+            control.child_command(cmd) if control else cmd, cwd=cwd, env=env,
+            own_process_group=control is not None,
+            lock_token=control.lock_token if control else None,
         )
         with (control.watch_child(proc) if control else nullcontext()), proc.stdout:
             for line in proc.stdout:
                 line = redact(line, key)
                 print(line, end="", flush=True)
                 log.write(line)
-            rc = proc.wait()
+            rc = runtime.wait_for_exit(proc)
         log.write(f"[{now_iso()}] exit={rc}\n")
         log.flush()
     if rc != 0:
         raise subprocess.CalledProcessError(rc, display)
-
-
-def shlex_quote(s: str) -> str:
-    import shlex
-    return shlex.quote(str(s))
 
 
 def read_json_maybe(path: Path) -> dict[str, Any] | None:
@@ -162,7 +137,7 @@ def read_json_maybe(path: Path) -> dict[str, Any] | None:
 
 def inspect_pdf_pages(py: Path, pdf: Path) -> int:
     code = "import pypdfium2 as pdfium,sys; d=pdfium.PdfDocument(sys.argv[1]); print(len(d)); d.close()"
-    out = subprocess.check_output([str(py), "-c", code, str(pdf)], text=True).strip()
+    out = runtime.capture_text([str(py), "-c", code, str(pdf)]).strip()
     return int(out)
 
 
@@ -310,13 +285,12 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"pipeline stage files missing: {missing}")
 
     module_check = "import onnxruntime,pypdfium2,PIL,reportlab,pypdf,cv2,lxml,networkx,yaml,tqdm"
-    subprocess.check_call([str(py), "-c", module_check])
-    pdfium_versions = subprocess.check_output(
+    runtime.run_checked([str(py), "-c", module_check])
+    pdfium_versions = runtime.capture_text(
         [str(py), "-c", (
             "import pypdfium2 as p; "
             "print(str(p.PYPDFIUM_INFO), str(p.PDFIUM_INFO))"
         )],
-        text=True,
     ).strip()
     if not pdfium_versions.startswith("5."):
         raise RuntimeError(
@@ -326,9 +300,8 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
     print(f"PDFium : {pdfium_versions}")
     dependency_versions = ocr_dependency_versions()
     print("OCR deps: " + ", ".join(f"{name}={value}" for name, value in dependency_versions.items()))
-    providers = subprocess.check_output(
+    providers = runtime.capture_text(
         [str(py), "-c", "import onnxruntime as o;print(','.join(o.get_available_providers()))"],
-        text=True,
     ).strip()
     if "CUDAExecutionProvider" not in providers:
         raise RuntimeError(f"CUDAExecutionProviderがありません: {providers}")
@@ -428,11 +401,9 @@ def select_job_output_dir(output_dir: Path, stem: str, key: str) -> Path:
 
 def lock_directory(directory: Path, locks: ExitStack) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    lock = locks.enter_context((directory / ".ndlocr.lock").open("a"))
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError(f"別のパイプラインが使用中です: {directory}") from None
+    token = locks.enter_context(runtime.try_file_lock(directory / ".ndlocr.lock"))
+    if token is None:
+        raise RuntimeError(f"別のパイプラインが使用中です: {directory}")
 
 
 def processing_cache_dir(preflight: dict[str, Any], stage: str, input_pdf: Path, input_hash: str) -> Path:
@@ -492,24 +463,6 @@ def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, An
     }
     atomic_json(state_path, checkpoint)
     return checkpoint
-
-
-def cuda_env() -> dict[str, str]:
-    env = os.environ.copy()
-    # Include every CUDA 12 runtime component required by ORT's CUDA/cuDNN extras.
-    # These wheels install shared libraries in separate nvidia/*/lib directories.
-    cuda_components = ("cudnn", "cublas", "cuda_nvrtc", "cuda_runtime",
-                       "curand", "cufft", "nvjitlink")
-    candidates = [Path(p) / "nvidia" / lib / "lib" for p in site.getsitepackages()
-                  for lib in cuda_components]
-    for cuda_root in (Path("/usr/local/cuda-12.8"), Path("/usr/local/cuda-12.9"),
-                      Path("/usr/local/cuda")):
-        candidates.extend((cuda_root / "lib64", cuda_root / "targets/x86_64-linux/lib"))
-    pieces = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
-    pieces.extend(str(p) for p in candidates if p.is_dir())
-    if pieces:
-        env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(pieces))
-    return env
 
 
 def is_supported_stage3_version(version: Any) -> bool:
@@ -954,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
         if control := RUN_CONTROL.get():
             run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
         else:
-            subprocess.run(command, cwd=engine_root, env=cuda_env(), check=True)
+            runtime.run_checked(command, cwd=engine_root, env=cuda_env())
         print("[OK] Dependencies, weights and all four CUDA model sessions verified")
         print("LM StudioはNDLOCR完了後のハンドオフ時に確認します。")
         return 0

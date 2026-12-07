@@ -76,7 +76,7 @@ class WebUIStorageTests(unittest.TestCase):
             content = b"%PDF-1.4"
             upload = jobs.save_upload("scan.pdf", io.BytesIO(content), len(content))
             data = {"uploads": [upload["id"]], "api_key": "example-token"}
-            with (patch("server.subprocess.Popen") as launch, patch("server.threading.Thread")):
+            with (patch("server.runtime.start_worker") as launch, patch("server.threading.Thread")):
                 state = jobs.launch(data)
                 self.assertEqual(launch.call_args.kwargs["env"]["LLM_API_KEY"], data["api_key"])
             self.assertTrue(state["requires_api_key"])

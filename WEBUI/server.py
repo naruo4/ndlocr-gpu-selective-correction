@@ -2,7 +2,6 @@
 
 import argparse
 import contextlib
-import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address, ip_network
 import json
@@ -11,13 +10,13 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import threading
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 from worker import ROOT, WORKFLOW_PHASE, pipeline, ready_model
+import platform_runtime as runtime
 
 STATIC = Path(__file__).with_name("static")
 TERMINAL = {"completed", "partial", "failed", "cancelled"}
@@ -227,11 +226,9 @@ class Jobs:
         }, api_key=api_key)
 
     def start(self, job, *, api_key=None):
-        with (self.data / "gpu.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RequestError(409, "別のGUIジョブが動作中です。") from None
+        with runtime.try_file_lock(self.data / "gpu.lock") as lock_token:
+            if lock_token is None:
+                raise RequestError(409, "別のGUIジョブが動作中です。")
             job_id = uuid4().hex
             directory = self.runs / job_id
             directory.mkdir()
@@ -255,11 +252,9 @@ class Jobs:
                 env["LLM_API_KEY"] = api_key or ""
             try:
                 with (directory / "worker.log").open("wb") as log:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-u", str(Path(__file__).with_name("worker.py")),
-                         str(directory), str(lock.fileno())],
-                        cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=log,
-                        stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
+                    proc = runtime.start_worker(
+                        [sys.executable, "-u", str(Path(__file__).with_name("worker.py")), str(directory)],
+                        cwd=self.root, env=env, log=log, lock_token=lock_token,
                     )
             except OSError:
                 pipeline.atomic_json(directory / "state.json", {
@@ -271,7 +266,7 @@ class Jobs:
 
     @staticmethod
     def reap(proc, directory):
-        code = proc.wait()
+        code = runtime.wait_for_exit(proc)
         path = directory / "state.json"
         state = pipeline.load_json(path)
         if state["status"] not in TERMINAL:
@@ -280,12 +275,8 @@ class Jobs:
 
     def states(self):
         states = []
-        with (self.data / "gpu.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                worker_running = False
-            except BlockingIOError:
-                worker_running = True
+        with runtime.try_file_lock(self.data / "gpu.lock") as lock_token:
+            worker_running = lock_token is None
             for path in self.runs.glob("*/state.json"):
                 state = pipeline.read_json_maybe(path)
                 if not state:
@@ -467,7 +458,7 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port は0〜65535で指定してください")
-    os.umask(0o077)
+    runtime.restrict_created_file_permissions()
     os.environ.update(NO_PROXY="*", no_proxy="*")
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         port = server.server_port
