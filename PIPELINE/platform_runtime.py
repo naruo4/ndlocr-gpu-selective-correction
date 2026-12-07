@@ -41,10 +41,13 @@ def cuda_env() -> dict[str, str]:
     return env
 
 
-def cuda_ocr_command(command: list[str]) -> list[str]:
+def cuda_ocr_command(
+    python: str, script: Path, script_args: list[str], *, python_options: tuple[str, ...] = (),
+) -> list[str]:
+    command = [python, *python_options]
     if sys.platform == "win32":
-        return [command[0], str(Path(__file__).resolve()), *command[1:]]
-    return command
+        command.append(str(Path(__file__).resolve()))
+    return [*command, str(script), *script_args]
 
 
 WINDOWS_CUDA_DLLS = {

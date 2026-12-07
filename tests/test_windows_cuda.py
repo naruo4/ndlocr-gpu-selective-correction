@@ -16,14 +16,36 @@ import platform_runtime as runtime
 
 class WindowsCudaTests(unittest.TestCase):
     def test_windows_wraps_the_ocr_command_and_preserves_environment(self):
-        command = ["python.exe", "日本語/ocr.py", "--check-device"]
+        script = Path("日本語/ocr.py")
+        args = ["--check-device"]
         with (patch.object(runtime.sys, "platform", "win32"),
               patch.dict(os.environ, {"PATH": "original"}, clear=True)):
-            wrapped = runtime.cuda_ocr_command(command)
-            self.assertEqual(wrapped[0], command[0])
-            self.assertEqual(Path(wrapped[1]), PIPELINE / "platform_runtime.py")
-            self.assertEqual(wrapped[2:], command[1:])
+            wrapped = runtime.cuda_ocr_command("python.exe", script, args, python_options=("-u", "-X", "utf8"))
+            self.assertEqual(wrapped, [
+                "python.exe", "-u", "-X", "utf8", str(PIPELINE / "platform_runtime.py"), str(script), *args,
+            ])
             self.assertEqual(runtime.cuda_env(), {"PATH": "original"})
+
+    def test_linux_launches_engine_directly_with_python_options(self):
+        script = Path("日本語/ocr.py")
+        with patch.object(runtime.sys, "platform", "linux"):
+            command = runtime.cuda_ocr_command("python", script, ["--check-device"], python_options=("-u",))
+        self.assertEqual(command, ["python", "-u", str(script), "--check-device"])
+
+    def test_windows_probe_check_passes_ocr_path_after_wrapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp).resolve()
+            ocr = engine / "src/ocr.py"
+            ocr.parent.mkdir()
+            ocr.touch()
+            with (patch.object(runtime.sys, "platform", "win32"),
+                  patch.object(ocr_cuda, "verify_engine_models"),
+                  patch.object(runtime, "run_checked") as launch):
+                self.assertEqual(ocr_cuda.main(["--engine-root", str(engine), "--check"]), 0)
+            self.assertEqual(launch.call_args.args[0], [
+                sys.executable, "-u", str(PIPELINE / "platform_runtime.py"), str(ocr),
+                "--device", "cuda", "--require-cuda", "--output", str(engine), "--check-device",
+            ])
 
     def test_missing_pinned_dll_is_reported_by_filename(self):
         with tempfile.TemporaryDirectory() as tmp:

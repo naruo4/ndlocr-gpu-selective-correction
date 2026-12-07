@@ -442,13 +442,13 @@ def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, An
     with tempfile.TemporaryDirectory(prefix=".ocr-", dir=out.parent) as tmp:
         staging = Path(tmp)
         print(f"\n=== NDLOCR CUDA: {input_pdf.name} ===")
-        cmd = [
-            preflight["python"], str(preflight["ocr"]), "--sourcepdf", str(input_pdf),
+        ocr_args = [
+            "--sourcepdf", str(input_pdf),
             "--output", str(staging), "--device", "cuda", "--require-cuda",
             "--no-pdf-page-output", "--pdf-dpi", preflight["settings"]["PDF_DPI"],
         ]
-        run_logged(runtime.cuda_ocr_command(cmd), work_root / "logs/00_ndlocr.log", cuda_env(),
-                   cwd=preflight["engine_root"])
+        command = runtime.cuda_ocr_command(preflight["python"], preflight["ocr"], ocr_args)
+        run_logged(command, work_root / "logs/00_ndlocr.log", cuda_env(), cwd=preflight["engine_root"])
         check = verify_ndlocr_outputs(Path(preflight["python"]), input_pdf, staging / ndl_json.name, staging / ndl_text_pdf.name)
         if not check.get("ok") or not (staging / raw_txt.name).is_file():
             raise RuntimeError(f"NDLOCR output validation failed: {check}")
@@ -908,9 +908,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"CUDA   : {pf['providers']}")
     print("LM     : deferred until NDLOCR completes (model may stay unloaded now)")
     if args.check:
-        command = [pf["python"], str(pf["ocr"]), "--output", str(output_dir),
-                   "--device", "cuda", "--require-cuda", "--check-device"]
-        command = runtime.cuda_ocr_command(command)
+        ocr_args = ["--output", str(output_dir), "--device", "cuda", "--require-cuda", "--check-device"]
+        command = runtime.cuda_ocr_command(pf["python"], pf["ocr"], ocr_args)
         if control := RUN_CONTROL.get():
             run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
         else:

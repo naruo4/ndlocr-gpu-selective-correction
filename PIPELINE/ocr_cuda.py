@@ -29,10 +29,10 @@ def main(argv: list[str] | None = None) -> int:
     if not ocr.is_file():
         raise RuntimeError(f"NDLOCR engine not found: {ocr}. Run scripts/setup_engine.py first.")
     verify_engine_models(ocr)
-    command = [sys.executable, "-u", str(ocr), "--device", "cuda", "--require-cuda"]
+    ocr_args = ["--device", "cuda", "--require-cuda"]
 
     if args.check:
-        command += ["--output", str(engine), "--check-device"]
+        ocr_args += ["--output", str(engine), "--check-device"]
     else:
         pdf = args.pdf.expanduser().resolve(strict=True)
         if not pdf.is_file() or pdf.suffix.lower() != ".pdf":
@@ -40,10 +40,11 @@ def main(argv: list[str] | None = None) -> int:
         input_hash = sha256_file(pdf)
         output = args.output_dir.expanduser().absolute()
         output.mkdir(parents=True, exist_ok=False)
-        command += ["--sourcepdf", str(pdf), "--output", str(output),
-                    "--pdf-dpi", "300", "--no-pdf-page-output"]
+        ocr_args += ["--sourcepdf", str(pdf), "--output", str(output),
+                     "--pdf-dpi", "300", "--no-pdf-page-output"]
 
-    runtime.run_checked(runtime.cuda_ocr_command(command), cwd=engine, env=runtime.cuda_env())
+    command = runtime.cuda_ocr_command(sys.executable, ocr, ocr_args, python_options=("-u",))
+    runtime.run_checked(command, cwd=engine, env=runtime.cuda_env())
     if args.check:
         print("[OK] All four CUDA model sessions initialized. OCR process exited.")
         return 0
