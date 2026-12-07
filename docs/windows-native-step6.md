@@ -6,13 +6,14 @@
 
 比較は、空の出力先で実行した新規 CUDA OCR と、同一の Linux OCR を入力にした応答再生の二つを行う。OCR はページ数、行数、順序、文字列、座標、信頼度を照合する。OCR JSON の `pdfinfo.pdf_path` を除き、初期 OCR TXT は改行コードを統一した上で、任意の末尾改行1つだけを同一視する。初期 OCR PDF は SHA-256 が一致すれば同一と判定し、PDFium のページ別抽出文字列の一致状況も記録する。SHA-256 が異なる初期 PDF はページ別抽出文字列の一致を必要とする。再生では Stage 0・1 の候補 UID と順序、Stage 2 の判定と修正文、補正 JSON／TXT、PDF のページ別抽出文字列、全20ページの描画差分を比較する。検索性と描画の基準は STEP 0 のまま適用する。
 
-Linux Mint 22.1、RTX 5070 Ti、ドライバー 595.99.02 で4モデルの CUDA 初期化と終了後の GPU 解放を確認した。新規 OCR は20ページ・376行で、STEP 0 の新規 OCR の JSON／TXT／PDF と SHA-256 が一致した。保存済み応答で校正行23/23、全行376/376の検索、全20ページの描画差分率0.0を確認した。Linux Bash CUI と GUI の保存キャッシュ試験では補正 JSON／TXT／PDF の SHA-256 が STEP 0 と一致した。GUI は排他の HTTP 409、中断、再実行、サーバー再起動後の復旧、成果物の取得を確認した。WSL2 の独立した再試験は下記の手順で行う。
+Linux Mint 22.1、RTX 5070 Ti、ドライバー 595.99.02 で4モデルの CUDA 初期化と終了後の GPU 解放を確認した。新規 OCR は20ページ・376行で、STEP 0 の新規 OCR の JSON／TXT／PDF と SHA-256 が一致した。保存済み応答で校正行23/23、全行376/376の検索、全20ページの描画差分率0.0を確認した。Linux Bash CUI と GUI の保存キャッシュ試験では補正 JSON／TXT／PDF の SHA-256 が STEP 0 と一致した。GUI は排他の HTTP 409、中断、再実行、サーバー再起動後の復旧、成果物の取得を確認した。
 
 ## Windows 実機による比較結果
 
 - Windows の新規 GPU OCR は20ページ・376行。正規化した初期 OCR JSON、初期 OCR PDF のバイト列、Stage 0〜3、補正済みの成果物、校正行23/23と全行376/376の検索性、全20ページの描画が Linux 基準と一致した。
 - 初期 OCR TXT は Linux で LF 396個、Windows で CRLF 395個。改行コードを統一すると、Linux に末尾改行が1つある点だけが異なる。本文、行順、途中の空行は一致した。
 - 初期 OCR PDF の SHA-256 は両方とも `769dca5d49f0dcd23daf33ff33d10754c8d40811df60ea13c7b5246a974265a7`。同じ Linux PDFium で両 PDF を抽出すると全20ページの文字列が一致した。一方、Windows 実機報告の抽出ハッシュは Linux と異なった。Wine の同梱 Windows PDFium でも同一 PDF の抽出結果が Linux と異なることを再現した。Windows 実機での抽出文字列自体は回収していない。
+- 確認済みの末尾改行と抽出環境の扱いを比較スクリプトに反映し、提出結果を再判定した。最終結果は `differences: []` だった。
 
 ## Windows での新規 OCR と保存応答の再生
 
@@ -41,6 +42,8 @@ Get-Content -Raw -Encoding utf8 (Join-Path $Out 'comparison.json')
 
 ## WSL2 の最終確認
 
+ユーザーによる WSL2 実環境での CUI・GUI の最終検証は、いずれも正常に完了した。以下は再確認時の手順。
+
 Windows がホストで WSL2 を起動できる環境から実施する。既存の Ubuntu 端末で `nvidia-smi` を確認し、`feature/windows-native` の検証コミットを専用チェックアウトに用意する。[Linux／WSL2 のセットアップ](../README.md#セットアップ) に従って既存の手順で Python 環境とエンジンを準備する。
 
 ```bash
@@ -54,6 +57,10 @@ Windows のブラウザーで `http://127.0.0.1:7863/` を開き、GPU 確認を
 ```bash
 bash PIPELINE/run_ndlocr_pipeline.sh "$HOME/検証.pdf" --work-dir OUTPUT/step6-wsl/work --output-dir OUTPUT/step6-wsl/result
 ```
+
+## 統合前の最終回帰
+
+GUI の設定欄に、設定がジョブ開始時に確定する旨の案内を追加した。Linux で案内が設定欄に表示されること、保存済み応答による既存ジョブの排他、中断、再実行、サーバー再起動後の継続、成果物の取得を確認した。補正 JSON・TXT・PDF は STEP 0 と SHA-256 が一致し、校正行23/23、全行376/376の検索と全20ページの描画差分ゼロを再確認した。ユニットテストは89件中82件成功し、Windows 専用7件をスキップした。
 
 ## GitHub Releases の配布手順
 
