@@ -24,7 +24,8 @@ from platform_runtime import WINDOWS_CUDA_DLLS
 
 APP_FILES = (
     "PIPELINE", "WEBUI", "LICENSE", "README.md", "README.en.md",
-    "THIRD_PARTY_NOTICES.md", "docs/windows-native-step4.md", "docs/windows-native-step5.md",
+    "THIRD_PARTY_NOTICES.md", "docs/windows-native-step0.md", "docs/windows-native-step4.md", "docs/windows-native-step5.md",
+    "docs/windows-native-step6.md", "docs/windows-portable.md",
     "patches",
     "scripts/portable_windows",
 )
@@ -170,7 +171,7 @@ def stage_runtime(stage, inputs, lock):
     fonts = python / "fonts"
     fonts.mkdir()
     shutil.copyfile(inputs["NotoSansCJKjp-Regular.otf"], fonts / "NotoSansCJKjp-Regular.otf")
-    for name in ("NotoSansCJK-OFL.txt", "DINOv3-LICENSE.md"):
+    for name in ("NotoSansCJK-OFL.txt", "DINOv3-LICENSE.md", "FlatBuffers-LICENSE"):
         shutil.copyfile(inputs[name], notices / name)
 
 

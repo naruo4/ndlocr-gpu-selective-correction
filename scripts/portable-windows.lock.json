@@ -19,6 +19,11 @@
       "file": "NotoSansCJK-OFL.txt",
       "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/LICENSE",
       "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+    },
+    {
+      "file": "FlatBuffers-LICENSE",
+      "url": "https://raw.githubusercontent.com/google/flatbuffers/v25.12.19/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
     }
   ],
   "wheels": [

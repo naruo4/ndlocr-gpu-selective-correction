@@ -73,3 +73,7 @@ if ($LASTEXITCODE -ne 0) { throw 'CUDA did not recover' }
 ```
 
 ポータブル版の Windows 実機確認はこれらの試験で記録します。配布元からの完成 ZIP のダウンロード確認と OS 間の完全一致検証は STEP 6 で行います。
+
+## STEP 5 Windows 実機結果
+
+ユーザーが Windows 11 で、Microsoft VC++ ランタイム x64 14.52.37029 を収録した `2e58052` の実機検証 ZIP を確認した。日本語と空白を含むパスへ展開し、同梱 Python から起動できた。PATH を制限した環境で4モデルの CUDA 初期化に成功し、GUI で新規 OCR、LM Studio 校正、PDF 生成まで完了した。GPU を非表示にすると終了コード1で停止し、環境変数を戻した後は CUDA 初期化が成功した。

@@ -4,6 +4,12 @@
 
 書籍などのスキャンPDFを、検索・コピーできるPDFに変換する非公式のコマンドラインツールです。[国立国会図書館のNDLOCR-Lite v2.0](https://github.com/ndl-lab/ndlocr-lite) にあるCUDA実行機能を使い、誤認識の可能性がある行をAIで照合します。元ページの見た目を保ちながら、位置情報付きの検索用テキスト層を生成します。
 
+## はじめかた
+
+**Windows 11 ネイティブ版**。ポータブル ZIP を展開し、`run_gui.bat` を起動します。NVIDIA ドライバーと LM Studio を用意してください。[Windows 11 の導入手順](docs/windows-portable.md)
+
+**Linux／WSL2**。仮想環境を用意して既存の Bash CUI または Web GUI を起動します。[Linux／WSL2 のセットアップ](#セットアップ)
+
 ## 処理の流れ
 
 1. **初期OCR**。NDLOCR-LiteがCUDA上でレイアウトを検出し、行ごとのテキストと位置を取得します。
@@ -13,7 +19,7 @@
 
 **全ページのテキストで文脈を確認し、画像を使う校正は候補行に絞る**のが、このパイプラインの特徴です。検索性と原本の見た目を両立することを目指しています。AIによる見落としや誤修正はあり得ます。個別の行で再試行後も有効な応答を得られなければ、元のOCRテキストを残し、検証レポートに未判定行として記録します。APIとの通信が失敗した場合や、検索・描画の検証を通らない場合は停止します。
 
-## 対応環境
+## Linux／WSL2 の対応環境
 
 - Linux（x86_64）または Windows 11 + WSL2（Ubuntu、x86_64）。WindowsではOCRパイプラインをWSL2側、LM StudioをWindows側で実行できます。macOS、AMD・Intel GPU、CPUのみの実行は対象外です。
 - NVIDIA GPUとCUDA 12.8以降のCUDA 12系に対応するNVIDIAドライバー。
@@ -21,10 +27,6 @@
 - 画像入力対応のOpenAI互換API（例：[LM Studio](https://lmstudio.ai/)）。
 
 動作確認環境：Linux Mint 22.1およびWindows 11 + WSL2（Ubuntu 26.04、仮想マシン内で検証）、RTX 5070 Ti（16 GB）、Python 3.12、ONNX Runtime GPU 1.26.0、CUDA 12系、cuDNN 9。LM Studioでは Qwen3-VL-8B、Qwen3.5-4B で確認しています。他のGPUやモデルでの性能・動作は保証しません。
-
-### Windows 11 ネイティブ版
-
-Windows ネイティブの開発・実機検証はこのブランチで進めています。GUI から使えるポータブル版のビルドと実機検証手順を掲載しています。[Windows 11 ポータブル版](docs/windows-native-step5.md)
 
 ## セットアップ
 
