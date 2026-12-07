@@ -35,19 +35,50 @@ def document_hash(path):
     return digest(document)
 
 
+def ocr_txt_content(text):
+    # One optional final newline is a serialization detail of the raw OCR TXT.
+    return digest(text.removesuffix("\n"))
+
+
 def artifacts(directory, stem, *, corrected):
     from pdf_backend import extract_text_pages
 
     basename = stem + "_corrected" if corrected else stem
     pdf = directory / (basename + (".pdf" if corrected else "_text.pdf"))
     pages = extract_text_pages(pdf)
-    return {
+    txt = (directory / f"{basename}.txt").read_text(encoding="utf-8")
+    result = {
         "pages": len(pages),
         "json": document_hash(directory / f"{basename}.json"),
-        "txt": digest((directory / f"{basename}.txt").read_text(encoding="utf-8")),
+        "txt": digest(txt),
         "pdf_text_per_page": digest([text.replace("\r\n", "\n") for text in pages]),
         "pdf_sha256": file_hash(pdf),
     }
+    if not corrected:
+        result["txt_content"] = ocr_txt_content(txt)
+    return result
+
+
+def reference_with_ocr_txt_content(reference, txt_path):
+    if "txt_content" in reference["ocr"]:
+        return reference
+    txt = txt_path.read_text(encoding="utf-8")
+    if digest(txt) != reference["ocr"]["txt"]:
+        raise ValueError("Fixture OCR TXT does not match the saved Linux reference")
+    return {**reference, "ocr": {**reference["ocr"], "txt_content": ocr_txt_content(txt)}}
+
+
+def compare_ocr(actual, reference):
+    diagnostics = {
+        "ocr_txt_with_terminal_newline_equal": actual["txt"] == reference["txt"],
+        "ocr_pdf_bytes_equal": actual["pdf_sha256"] == reference["pdf_sha256"],
+        "ocr_pdf_extracted_text_equal": actual["pdf_text_per_page"] == reference["pdf_text_per_page"],
+    }
+    # PDFium can extract different text from identical PDFs on different systems.
+    # Keep extraction equality mandatory when the initial PDFs differ in bytes.
+    equivalent_pdf = diagnostics["ocr_pdf_bytes_equal"] or diagnostics["ocr_pdf_extracted_text_equal"]
+    same_ocr = all(actual[key] == reference[key] for key in ("pages", "lines", "json", "txt_content"))
+    return same_ocr and equivalent_pdf, diagnostics
 
 
 def cache_hashes(directory):
@@ -155,11 +186,19 @@ def main():
         raise RuntimeError("Source PDF changed")
     differences = []
     if args.reference:
-        expected = read_json(args.reference)
+        expected = reference_with_ocr_txt_content(
+            read_json(args.reference), fixture / "ocr" / f"{pdf.stem}.txt",
+        )
         for section in ("input_sha256", "ocr", "stage0_candidates", "stage1_candidates",
                         "stage2_decisions", "stage2_counts", "validation", "corrected", "visual_diffs"):
             actual, reference = report[section], expected[section]
-            if section in {"ocr", "corrected"}:
+            if section == "ocr":
+                equivalent, diagnostics = compare_ocr(actual, reference)
+                report.update(diagnostics)
+                if not equivalent:
+                    differences.append(section)
+                continue
+            if section == "corrected":
                 # Record PDF byte equality independently from the strict text comparison.
                 report[f"{section}_pdf_bytes_equal"] = actual["pdf_sha256"] == reference["pdf_sha256"]
                 actual = {k: v for k, v in actual.items() if k != "pdf_sha256"}

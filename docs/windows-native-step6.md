@@ -4,9 +4,15 @@
 
 [STEP 0](windows-native-step0.md) の20ページ PDF、300 DPI、固定4モデル、保存済み Stage 1 の7バッチと Stage 2 の60件を使用する。実 LM Studio を使った Windows の一気通貫検証結果は [STEP 5](windows-native-step5.md#step-5-windows-実機結果) に記録した。応答の揺らぎを排除する再現実験では LM Studio を使用しない。
 
-比較は、空の出力先で実行した新規 CUDA OCR と、同一の Linux OCR を入力にした応答再生の二つを行う。OCR はページ数、行数、順序、文字列、座標、信頼度、初期 PDF のページ別抽出文字列を照合する。OCR JSON の `pdfinfo.pdf_path` と TXT の改行コードは環境差として正規化する。再生では Stage 0・1 の候補 UID と順序、Stage 2 の判定と修正文、補正 JSON／TXT、PDF のページ別抽出文字列、全20ページの描画差分を比較する。PDF の SHA-256 は両環境で記録し、検索性と描画の基準は STEP 0 のまま適用する。
+比較は、空の出力先で実行した新規 CUDA OCR と、同一の Linux OCR を入力にした応答再生の二つを行う。OCR はページ数、行数、順序、文字列、座標、信頼度を照合する。OCR JSON の `pdfinfo.pdf_path` を除き、初期 OCR TXT は改行コードを統一した上で、任意の末尾改行1つだけを同一視する。初期 OCR PDF は SHA-256 が一致すれば同一と判定し、PDFium のページ別抽出文字列の一致状況も記録する。SHA-256 が異なる初期 PDF はページ別抽出文字列の一致を必要とする。再生では Stage 0・1 の候補 UID と順序、Stage 2 の判定と修正文、補正 JSON／TXT、PDF のページ別抽出文字列、全20ページの描画差分を比較する。検索性と描画の基準は STEP 0 のまま適用する。
 
-Linux Mint 22.1、RTX 5070 Ti、ドライバー 595.99.02 で4モデルの CUDA 初期化と終了後の GPU 解放を確認した。新規 OCR は20ページ・376行で、STEP 0 の新規 OCR の JSON／TXT／PDF と SHA-256 が一致した。保存済み応答で校正行23/23、全行376/376の検索、全20ページの描画差分率0.0を確認した。Linux Bash CUI と GUI の保存キャッシュ試験では補正 JSON／TXT／PDF の SHA-256 が STEP 0 と一致した。GUI は排他の HTTP 409、中断、再実行、サーバー再起動後の復旧、成果物の取得を確認した。ユニットテストは77件成功、Windows 専用7件をスキップした。WSL2 の独立した再試験と Windows からの比較結果の回収は下記の手順で行う。
+Linux Mint 22.1、RTX 5070 Ti、ドライバー 595.99.02 で4モデルの CUDA 初期化と終了後の GPU 解放を確認した。新規 OCR は20ページ・376行で、STEP 0 の新規 OCR の JSON／TXT／PDF と SHA-256 が一致した。保存済み応答で校正行23/23、全行376/376の検索、全20ページの描画差分率0.0を確認した。Linux Bash CUI と GUI の保存キャッシュ試験では補正 JSON／TXT／PDF の SHA-256 が STEP 0 と一致した。GUI は排他の HTTP 409、中断、再実行、サーバー再起動後の復旧、成果物の取得を確認した。WSL2 の独立した再試験は下記の手順で行う。
+
+## Windows 実機による比較結果
+
+- Windows の新規 GPU OCR は20ページ・376行。正規化した初期 OCR JSON、初期 OCR PDF のバイト列、Stage 0〜3、補正済みの成果物、校正行23/23と全行376/376の検索性、全20ページの描画が Linux 基準と一致した。
+- 初期 OCR TXT は Linux で LF 396個、Windows で CRLF 395個。改行コードを統一すると、Linux に末尾改行が1つある点だけが異なる。本文、行順、途中の空行は一致した。
+- 初期 OCR PDF の SHA-256 は両方とも `769dca5d49f0dcd23daf33ff33d10754c8d40811df60ea13c7b5246a974265a7`。同じ Linux PDFium で両 PDF を抽出すると全20ページの文字列が一致した。一方、Windows 実機報告の抽出ハッシュは Linux と異なった。Wine の同梱 Windows PDFium でも同一 PDF の抽出結果が Linux と異なることを再現した。Windows 実機での抽出文字列自体は回収していない。
 
 ## Windows での新規 OCR と保存応答の再生
 
@@ -31,7 +37,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Fresh CUDA OCR failed' }
 Get-Content -Raw -Encoding utf8 (Join-Path $Out 'comparison.json')
 ```
 
-`differences` が空なら、正規化した OCR、再生結果、検索性、描画の比較が一致している。差分があれば `comparison.json` と実行ログを保存する。スクリプトが途中で停止した場合は Powershell の出力と停止した工程の出力先を記録する。`ocr_pdf_bytes_equal` と `corrected_pdf_bytes_equal` は各 PDF のバイト一致を示す。実 LM Studio を使う GUI の確認は [STEP 5 の手順](windows-native-step5.md#windows-実機での検証) を使う。
+`differences` が空なら、OCR、再生結果、検索性、描画が比較基準を満たしている。`ocr_txt_with_terminal_newline_equal` は改行コード変換後の末尾改行を含む TXT の一致、`ocr_pdf_extracted_text_equal` は初期 PDF のページ別抽出文字列の一致を示す。`ocr_pdf_bytes_equal` と `corrected_pdf_bytes_equal` は各 PDF のバイト一致を示す。差分があれば `comparison.json` と実行ログを保存する。途中で停止した場合は PowerShell の出力と停止した工程を記録する。実 LM Studio を使う GUI の確認は [STEP 5 の手順](windows-native-step5.md#windows-実機での検証) を使う。
 
 ## WSL2 の最終確認
 
