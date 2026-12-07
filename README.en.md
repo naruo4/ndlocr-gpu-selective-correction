@@ -15,12 +15,16 @@ An unofficial command-line tool that turns scanned books and other documents int
 
 ## Supported environments
 
-- Linux (x86_64) or Windows 11 with WSL2 (Ubuntu, x86_64). On Windows, run the OCR pipeline in WSL2 and LM Studio on Windows. Native Windows execution, macOS, AMD/Intel GPUs, and CPU-only execution are outside the supported scope.
+- Linux (x86_64) or Windows 11 with WSL2 (Ubuntu, x86_64). On Windows, run the OCR pipeline in WSL2 and LM Studio on Windows. macOS, AMD/Intel GPUs, and CPU-only execution are outside the supported scope.
 - An NVIDIA GPU and a driver compatible with CUDA 12.8 or later in the CUDA 12 series.
 - Python 3.12, Git, Bash, and internet access to download models and dependencies.
 - An OpenAI-compatible API with image input, such as [LM Studio](https://lmstudio.ai/).
 
 Tested configurations: Linux Mint 22.1 and Windows 11 + WSL2 (Ubuntu 26.04, tested inside a virtual machine), RTX 5070 Ti (16 GB), Python 3.12, ONNX Runtime GPU 1.26.0, CUDA 12 and cuDNN 9. LM Studio was tested with Qwen3-VL-8B and Qwen3.5-4B. Performance and compatibility with other GPUs or models are not guaranteed.
+
+### Windows 11 native build
+
+This branch includes a native Windows build. See the build, startup, and hardware verification instructions. [Windows 11 portable build (Japanese)](docs/windows-native-step5.md)
 
 ## Setup
 

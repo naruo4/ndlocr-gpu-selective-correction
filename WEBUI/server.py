@@ -510,6 +510,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="NDLOCRローカルWeb UI")
     parser.add_argument("--port", type=int, default=7861)
+    parser.add_argument("--open-browser", action="store_true")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port は0〜65535で指定してください")
@@ -519,7 +520,13 @@ def main():
         port = server.server_port
         server.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         server.jobs = Jobs(ROOT)
-        print(f"NDLOCR Web UI: http://127.0.0.1:{port}/", flush=True)
+        url = f"http://127.0.0.1:{port}/"
+        print(f"NDLOCR Web UI: {url}", flush=True)
+        if args.open_browser:
+            import webbrowser
+
+            if not webbrowser.open(url):
+                print("ブラウザーで上に表示された URL を開いてください。", flush=True)
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
 

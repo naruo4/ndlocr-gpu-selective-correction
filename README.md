@@ -15,12 +15,16 @@
 
 ## 対応環境
 
-- Linux（x86_64）または Windows 11 + WSL2（Ubuntu、x86_64）。WindowsではOCRパイプラインをWSL2側、LM StudioをWindows側で実行できます。Windowsネイティブ実行、macOS、AMD・Intel GPU、CPUのみの実行は対象外です。
+- Linux（x86_64）または Windows 11 + WSL2（Ubuntu、x86_64）。WindowsではOCRパイプラインをWSL2側、LM StudioをWindows側で実行できます。macOS、AMD・Intel GPU、CPUのみの実行は対象外です。
 - NVIDIA GPUとCUDA 12.8以降のCUDA 12系に対応するNVIDIAドライバー。
 - Python 3.12、Git、Bash、モデル・依存ライブラリを取得するためのインターネット接続。
 - 画像入力対応のOpenAI互換API（例：[LM Studio](https://lmstudio.ai/)）。
 
 動作確認環境：Linux Mint 22.1およびWindows 11 + WSL2（Ubuntu 26.04、仮想マシン内で検証）、RTX 5070 Ti（16 GB）、Python 3.12、ONNX Runtime GPU 1.26.0、CUDA 12系、cuDNN 9。LM Studioでは Qwen3-VL-8B、Qwen3.5-4B で確認しています。他のGPUやモデルでの性能・動作は保証しません。
+
+### Windows 11 ネイティブ版
+
+Windows ネイティブの開発・実機検証はこのブランチで進めています。GUI から使えるポータブル版のビルドと実機検証手順を掲載しています。[Windows 11 ポータブル版](docs/windows-native-step5.md)
 
 ## セットアップ
 

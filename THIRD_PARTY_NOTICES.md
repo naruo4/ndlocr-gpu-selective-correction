@@ -16,3 +16,12 @@
 The upstream layout model fetched during setup uses a ViT-Tiny backbone distilled from DINOv3. The [DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md) also applies as specified by upstream. The model weights are fetched separately during setup.
 
 インストールされる依存ライブラリ、利用者が選ぶAIモデルや文書には、それぞれの条件が適用されます。 / Installed dependencies, user-selected AI models, and input documents remain subject to their respective terms.
+
+## Windows ポータブル版 / Windows portable build
+
+ポータブル ZIP は固定された OCR モデルと上流のライセンスを `.engine/ndlocr-lite/` に収録します。DINOv3 ライセンス原文は `licenses/DINOv3-LICENSE.md` に含まれます。 / The portable ZIP includes the pinned OCR models and upstream notices under `.engine/ndlocr-lite/` and the DINOv3 License under `licenses/`.
+
+- CPython 3.12.10 x64 のライセンスは `python/LICENSE.txt`。 / The CPython license is included as `python/LICENSE.txt`.
+- ランタイムと Python ライブラリのライセンスは `python/Lib/site-packages/` の各 `.dist-info` などに同梱。CUDA と cuDNN は NVIDIA の条件が適用されます。 / Library notices are included with their distributions. NVIDIA terms apply to the CUDA and cuDNN binaries. [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/archive/12.9.2/eula/index.html) · [cuDNN SLA](https://docs.nvidia.com/cudnn/reference/eula/)
+- x64 のアプリローカル VC++ DLL には Microsoft の再配布条件が適用されます。 / App-local x64 Visual C++ DLLs are subject to Microsoft's redistribution terms. [Microsoft terms and REDIST list](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files)
+- Noto Sans CJK JP Regular 2.004 は SIL Open Font License 1.1。原文は `licenses/NotoSansCJK-OFL.txt`。 / Noto Sans CJK JP Regular 2.004 is licensed under SIL OFL 1.1, included in `licenses/`. [Noto CJK](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004)

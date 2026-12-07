@@ -195,10 +195,13 @@ def popen(command, *, lock_token=None, env=None, **kwargs):
     # Windows venv's python.exe launches another process. Bypass the redirector
     # so Job assignment applies to the interpreter itself before the gate opens.
     # Preserve the venv using the same mechanism as CPython multiprocessing.
-    if (os.path.normcase(command[0]) == os.path.normcase(sys.executable)
-            and os.path.normcase(sys.executable) != os.path.normcase(sys._base_executable)):
-        command = [sys._base_executable, *command[1:]]
-        env = {**(os.environ if env is None else env), "__PYVENV_LAUNCHER__": sys.executable}
+    if os.path.normcase(command[0]) == os.path.normcase(sys.executable):
+        if os.path.normcase(sys.executable) != os.path.normcase(sys._base_executable):
+            command = [sys._base_executable, *command[1:]]
+            env = {**(os.environ if env is None else env), "__PYVENV_LAUNCHER__": sys.executable}
+        elif sys.flags.ignore_environment:
+            # The embeddable ._pth ignores PYTHON* settings. Keep user site off.
+            command = [command[0], "-I", "-B", "-X", "utf8", "-u", *command[1:]]
     if env is not None:
         kwargs["env"] = env
 
@@ -380,6 +383,10 @@ def check_japanese_font():
     try:
         query = LogFont(charset=SHIFTJIS_CHARSET)
         enumerate_fonts(dc, ctypes.byref(query), font_match, 0, 0)
+        if not found:
+            # GDI can omit private fonts from a wildcard enumeration.
+            query.face_name = "Noto Sans CJK JP"
+            enumerate_fonts(dc, ctypes.byref(query), font_match, 0, 0)
     finally:
         delete_dc(dc)
     if not found:

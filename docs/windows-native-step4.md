@@ -95,5 +95,14 @@ try {
 - 既存の HTML、CSS、JavaScript と画面の操作フローを維持。CUI と同じパイプライン、CUDA 初期化、日本語フォント確認、PDF 検証を使う。Windows のサーバーではワーカーを監視する独立プロセスと Job Object を使い、GPU ロックには子プロセスに継承できる排他ファイルハンドルを使用する。
 - Windows の履歴 JSON を共有読取りにし、置換が一時的に競合した場合は短時間だけ再試行する。日本語ログは UTF-8 を使い、静的ファイルの MIME タイプは OS の設定に依存しない。Windows に固有の予約名・ADS・ジャンクションを生成先の検査対象とした。
 - Linux の HTTP 経由で日本語名のアップロード、GPU 排他、取消・再実行・再開、サーバー再起動後の継続、PDF ダウンロードを確認した。Linux 上の保存応答を使った回帰試験では、補正 JSON／TXT／PDF のハッシュが基準と一致した。校正行23/23、全行376/376を検索でき、全20ページの描画差分率は0.0だった。
-- Linux のユニットテストは67件成功、Windows 専用6件はスキップ。GPU 非表示時の GUI 診断は失敗として記録され、成果物は生成されなかった。この工程の Linux 試験では GPU が見えなかったため、新規 CUDA OCR は再実行していない。STEP 4 の Windows GUI と実 LM Studio の一気通貫実機検証は未実施。
+- Linux のユニットテストは67件成功、Windows 専用6件はスキップ。GPU 非表示時の GUI 診断は失敗として記録され、成果物は生成されなかった。この工程の Linux 試験では GPU が見えなかったため、新規 CUDA OCR は再実行していない。
 - Windows の venv リダイレクターを経由せず、仮想環境を維持した実インタープリターを管理する。[CPython の venv](https://docs.python.org/3.12/library/venv.html)・[Windows のハンドル継承](https://learn.microsoft.com/en-us/windows/win32/procthread/inheritance)・[Windows のファイル共有](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)・[Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+
+## Windows 11 実機結果
+
+ユーザーが Windows 11（QEMU、GPU パススルー）で STEP 4 を検証した。
+
+- GUI 起動、GPU 診断、UTF-8 のログ表示、および Windows 専用テスト11件の成功を確認した。
+- LM Studio を使った実処理で、初期 OCR から校正、検索可能 PDF 生成まで完了した。キャッシュ再利用、二重起動防止、中断と再実行も成功した。
+- サーバー再起動およびワーカー強制終了から復旧した。CUDA 異常時は安全に停止し、CUDA の復元後は正常に実行できた。
+- 保存応答を使った OS 間の完全一致検証は STEP 6 で行う。

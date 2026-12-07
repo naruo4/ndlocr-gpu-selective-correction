@@ -1,0 +1,8 @@
+python312.zip
+.
+Lib\site-packages
+..\PIPELINE
+..\PIPELINE\stages
+..\WEBUI
+..\.engine\ndlocr-lite\src
+import site
