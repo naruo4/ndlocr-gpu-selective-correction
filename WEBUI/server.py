@@ -5,7 +5,6 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address, ip_network
 import json
-import mimetypes
 import os
 from pathlib import Path
 import re
@@ -19,6 +18,11 @@ from worker import ROOT, WORKFLOW_PHASE, pipeline, ready_model
 import platform_runtime as runtime
 
 STATIC = Path(__file__).with_name("static")
+STATIC_FILES = {
+    "/": ("index.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/style.css": ("style.css", "text/css"),
+}
 TERMINAL = {"completed", "partial", "failed", "cancelled"}
 MAX_UPLOAD = 4 * 1024**3
 MAX_FILES = 100
@@ -89,6 +93,10 @@ def pdf_name(value):
             or len(value.encode("utf-8")) > 175
             or any(ord(char) < 32 or ord(char) == 127 for char in value)):
         raise RequestError(400, "使用できないPDFファイル名です。")
+    try:
+        runtime.check_input_name(name)
+    except ValueError:
+        raise RequestError(400, "使用できないPDFファイル名です。") from None
     return value
 
 
@@ -104,7 +112,11 @@ def output_directory(root, value):
             or "\\" in value or len(value.encode("utf-8")) > 175):
         raise RequestError(400, "保存先はOUTPUT内のフォルダ名を指定してください。")
     output = root / value
-    if output.is_symlink() or (output.exists() and not output.is_dir()):
+    try:
+        runtime.check_windows_component(value)
+    except ValueError:
+        raise RequestError(400, "指定の保存先を使用できません。") from None
+    if runtime.is_redirected_path(output) or (output.exists() and not output.is_dir()):
         raise RequestError(400, "指定の保存先を使用できません。")
     return output
 
@@ -165,6 +177,7 @@ class Jobs:
         self.runs = self.data / "jobs"
         self.output = root / "OUTPUT"
         for directory in (self.uploads, self.runs, self.output):
+            runtime.check_managed_path(self.root, directory)
             directory.mkdir(parents=True, exist_ok=True)
         if self.output.is_symlink():
             raise RuntimeError("OUTPUTは専用チェックアウト内のディレクトリにしてください。")
@@ -197,7 +210,12 @@ class Jobs:
 
     def directory(self, job_id):
         directory = self.runs / identifier(job_id)
-        if not (directory / "state.json").is_file():
+        state = directory / "state.json"
+        try:
+            runtime.check_managed_path(self.runs, state)
+        except FileExistsError:
+            raise RequestError(404, "ジョブが見つかりません。") from None
+        if not state.is_file():
             raise RequestError(404, "ジョブが見つかりません。")
         return directory
 
@@ -215,9 +233,11 @@ class Jobs:
         if not check:
             for upload_id in dict.fromkeys(map(identifier, uploads)):
                 directory = self.uploads / upload_id
+                runtime.check_managed_path(self.uploads, directory)
                 entries = [path for path in directory.glob("*") if path.suffix.lower() == ".pdf"]
                 if len(entries) != 1 or not entries[0].is_file():
                     raise RequestError(404, "アップロード済みのPDFが見つかりません。")
+                runtime.check_managed_path(self.uploads, entries[0])
                 inputs.append(str(entries[0]))
         return self.start({
             "check": check, "inputs": inputs, "uploads": uploads if not check else [],
@@ -226,16 +246,22 @@ class Jobs:
         }, api_key=api_key)
 
     def start(self, job, *, api_key=None):
-        with runtime.try_file_lock(self.data / "gpu.lock") as lock_token:
+        output = Path(job["output"])
+        runtime.check_managed_path(self.output, output)
+        for source in job["inputs"]:
+            runtime.check_managed_path(self.uploads, Path(source))
+        with self.worker_lock() as lock_token:
             if lock_token is None:
                 raise RequestError(409, "別のGUIジョブが動作中です。")
+            if sys.platform == "win32":
+                self.history(worker_running=False)
             job_id = uuid4().hex
             directory = self.runs / job_id
             directory.mkdir()
             state = {
                 "id": job_id, "created": pipeline.now_iso(), "status": "queued",
                 "check": job["check"], "files": [Path(path).name for path in job["inputs"]],
-                "settings": job["settings"], "output": str(Path(job["output"]).relative_to(self.output)),
+                "settings": job["settings"], "output": str(output.relative_to(self.output)),
                 "results": [], "message": "", "api_mode": job.get("api_mode", "local"),
                 "requires_api_key": job.get("requires_api_key", False),
             }
@@ -264,6 +290,11 @@ class Jobs:
             threading.Thread(target=self.reap, args=(proc, directory), daemon=True).start()
         return state
 
+    def worker_lock(self):
+        path = self.data / "gpu.lock"
+        runtime.check_managed_path(self.root, path)
+        return runtime.try_worker_lock(path)
+
     @staticmethod
     def reap(proc, directory):
         code = runtime.wait_for_exit(proc)
@@ -273,31 +304,51 @@ class Jobs:
             pipeline.atomic_json(path, {**state, "status": "failed",
                                        "message": f"処理プロセスが終了しました（コード {code}）。"})
 
-    def states(self):
+    def history(self, *, worker_running):
         states = []
-        with runtime.try_file_lock(self.data / "gpu.lock") as lock_token:
-            worker_running = lock_token is None
-            for path in self.runs.glob("*/state.json"):
-                state = pipeline.read_json_maybe(path)
-                if not state:
-                    continue
-                if not worker_running and state["status"] not in TERMINAL:
-                    state.update(status="failed", message="処理プロセスが終了しました。同じ設定で再実行できます。")
-                    pipeline.atomic_json(path, state)
-                states.append(state)
+        for path in self.runs.glob("*/state.json"):
+            try:
+                runtime.check_managed_path(self.runs, path)
+            except FileExistsError:
+                continue
+            state = pipeline.read_json_maybe(path)
+            if not state:
+                continue
+            if not worker_running:
+                self.recover_state(path, state)
+            states.append(state)
         return sorted(states, key=lambda state: (state["created"], state["id"]), reverse=True)
+
+    def states(self):
+        with self.worker_lock() as lock_token:
+            return self.history(worker_running=lock_token is None)
+
+    @staticmethod
+    def recover_state(path, state):
+        if state["status"] not in TERMINAL:
+            state.update(status="failed", message="処理プロセスが終了しました。同じ設定で再実行できます。")
+            pipeline.atomic_json(path, state)
+
+    def read_state(self, directory):
+        path = directory / "state.json"
+        state = pipeline.load_json(path)
+        if sys.platform == "win32" and state["status"] not in TERMINAL:
+            with self.worker_lock() as lock_token:
+                if lock_token is not None:
+                    state = pipeline.load_json(path)
+                    self.recover_state(path, state)
+        return state
 
     def state(self, job_id, log=False):
         directory = self.directory(job_id)
-        state = pipeline.load_json(directory / "state.json")
+        state = self.read_state(directory)
         state["cancel_requested"] = state["status"] not in TERMINAL and (directory / "cancel").exists()
         raw = b""
         log_start = 0
         if log and (path := directory / "worker.log").is_file():
-            with path.open("rb") as stream:
-                log_start = stream.seek(max(0, os.fstat(stream.fileno()).st_size - MAX_LOG))
-                raw = stream.read(MAX_LOG)
-                state["log"] = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", errors="replace"))
+            runtime.check_managed_path(self.runs, path)
+            log_start, raw = runtime.read_log_tail(path, MAX_LOG)
+            state["log"] = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode(runtime.LOG_ENCODING, runtime.LOG_ERRORS))
         state["progress"] = job_progress(state, raw, log_start)
         state.pop("workflow", None)
         for index, result in enumerate(state["results"]):
@@ -308,18 +359,22 @@ class Jobs:
 
     def command(self, job_id, action, *, api_key=None):
         directory = self.directory(job_id)
-        state = pipeline.load_json(directory / "state.json")
+        state = self.read_state(directory)
         if action == "retry":
             if state["status"] not in TERMINAL or state["check"]:
                 raise RequestError(409, "終了済みのPDFジョブを選択してください。")
-            job = pipeline.load_json(directory / "job.json")
+            path = directory / "job.json"
+            runtime.check_managed_path(self.runs, path)
+            job = pipeline.load_json(path)
             if job.get("requires_api_key") and api_key is None:
                 raise RequestError(400, "再実行するには、このジョブのAPIキーを入力してください。")
             return self.start({**job, "requires_api_key": api_key is not None}, api_key=api_key)
         if (action == "resume" and state["status"] != "waiting_for_llm"
                 or state["status"] in TERMINAL or (directory / "cancel").exists()):
             raise RequestError(409, "現在のジョブ状態では操作できません。")
-        (directory / action).touch()
+        marker = directory / action
+        runtime.check_managed_path(self.runs, marker)
+        marker.touch()
         return {"accepted": True}
 
     def artifact(self, job_id, index, name):
@@ -328,7 +383,8 @@ class Jobs:
             path = Path(state["results"][index]["outputs"][name])
             if not path.resolve().is_relative_to(self.output) or not path.is_file():
                 raise KeyError
-        except (IndexError, KeyError):
+            runtime.check_managed_path(self.output, path)
+        except (IndexError, KeyError, ValueError, FileExistsError):
             raise RequestError(404, "成果物が見つかりません。") from None
         return path
 
@@ -406,10 +462,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         jobs = self.server.jobs
-        static_files = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
-        if path in static_files:
-            file = STATIC / static_files[path]
-            self.send_data(file.read_bytes(), mimetypes.guess_type(file.name)[0] + "; charset=utf-8")
+        if path in STATIC_FILES:
+            filename, content_type = STATIC_FILES[path]
+            self.send_data((STATIC / filename).read_bytes(), content_type + "; charset=utf-8")
         elif path == "/api/jobs":
             self.send_json([{
                 "id": state["id"], "status": state["status"], "created": state["created"],

@@ -166,11 +166,26 @@ def try_file_lock(path: Path):
 
 def inherited_lock_token(value: str) -> int:
     token = int(value)
-    os.fstat(token)
+    if sys.platform == "win32":
+        os.get_handle_inheritable(token)  # Validate the inherited native handle.
+    else:
+        os.fstat(token)
     return token
 
 
+def try_worker_lock(path: Path):
+    if sys.platform == "win32":
+        from windows_cui_runtime import try_worker_lock as windows_worker_lock
+
+        return windows_worker_lock(path)
+    return try_file_lock(path)
+
+
 def start_worker(command, *, cwd, env, log, lock_token):
+    if sys.platform == "win32":
+        from windows_cui_runtime import start_worker as windows_start_worker
+
+        return windows_start_worker(command, cwd=cwd, env=env, log=log, lock_token=lock_token)
     return subprocess.Popen(
         [*command, str(lock_token)], cwd=cwd, env=env,
         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -189,11 +204,12 @@ def start_logged_process(command, *, cwd, env, own_process_group, lock_token):
 
 
 @contextmanager
-def logged_process(command, *, cwd, env, own_process_group, lock_token):
-    if sys.platform == "win32" and not own_process_group:
+def logged_process(command, *, cwd, env, own_process_group, lock_token, cancel_requested=None):
+    if sys.platform == "win32":
         from windows_cui_runtime import logged_process as windows_process
 
-        with windows_process(command, cwd=cwd, env=env, encoding=LOG_ENCODING, errors=LOG_ERRORS) as child:
+        with windows_process(command, cwd=cwd, env=env, encoding=LOG_ENCODING, errors=LOG_ERRORS,
+                              lock_token=lock_token, cancel_requested=cancel_requested) as child:
             yield child
         return
 
@@ -203,9 +219,11 @@ def logged_process(command, *, cwd, env, own_process_group, lock_token):
         yield proc, proc.stdout
 
 
-def wait_for_exit(proc):
+def wait_for_exit(proc, *, cancel_requested=None):
     if sys.platform == "win32":
         while True:
+            if cancel_requested and cancel_requested():
+                raise KeyboardInterrupt
             try:
                 return proc.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
@@ -290,6 +308,14 @@ def read_log_tail(path: Path, max_bytes: int) -> tuple[int, bytes]:
         return offset, stream.read(max_bytes)
 
 
+def open_shared_text(path: Path):
+    if sys.platform == "win32":
+        from windows_cui_runtime import open_shared_read
+
+        return open_shared_read(path, encoding=LOG_ENCODING)
+    return path.open("r", encoding=LOG_ENCODING)
+
+
 def is_redirected_path(path: Path) -> bool:
     return path.is_symlink() or (sys.platform == "win32" and path.is_junction())
 
@@ -303,12 +329,15 @@ def check_managed_path(root: Path, path: Path) -> None:
                 raise FileExistsError(f"Managed path is a symlink or junction: {current}")
 
 
-def check_input_name(path: Path) -> None:
+def check_windows_component(name: str) -> None:
     if sys.platform == "win32":
-        stem = path.stem
-        if (not stem or stem.endswith((" ", ".")) or PureWindowsPath(stem).is_reserved()
-                or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in stem)):
-            raise ValueError(f"Cannot use this PDF filename for Windows output: {path.name}")
+        if (not name or name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved()
+                or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name)):
+            raise ValueError(f"Cannot use this name in Windows output: {name}")
+
+
+def check_input_name(path: Path) -> None:
+    check_windows_component(path.stem)
 
 
 def publish_new_file(staging: Path, target: Path) -> None:
@@ -328,6 +357,10 @@ def atomic_write_bytes(path: Path, data: bytes, *, new_file: bool = False) -> No
             os.fsync(stream.fileno())
         if new_file:
             publish_new_file(Path(tmp), path)
+        elif sys.platform == "win32":
+            from windows_cui_runtime import replace_with_retry
+
+            replace_with_retry(tmp, path)
         else:
             os.replace(tmp, path)
     except Exception:

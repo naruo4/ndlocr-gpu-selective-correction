@@ -70,7 +70,7 @@ def atomic_json(path: Path, obj: Any, *, new_file: bool = False) -> None:
 
 
 def load_json(path: Path) -> Any:
-    with path.open("r", encoding="utf-8") as f:
+    with runtime.open_shared_text(path) as f:
         return json.load(f)
 
 
@@ -108,6 +108,7 @@ def run_logged(cmd: list[str], log_path: Path, env: dict[str, str], cwd: Path | 
     runtime.check_managed_path(log_path.parent, log_path)
     print(f"$ {display}", flush=True)
     control = RUN_CONTROL.get()
+    cancel_requested = control.child_cancel_requested if control and sys.platform == "win32" else None
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n[{now_iso()}] $ {display}\n")
         log.flush()
@@ -115,12 +116,13 @@ def run_logged(cmd: list[str], log_path: Path, env: dict[str, str], cwd: Path | 
             control.child_command(cmd) if control else cmd, cwd=cwd, env=env,
             own_process_group=control is not None,
             lock_token=control.lock_token if control else None,
+            cancel_requested=cancel_requested,
         ) as (proc, lines), (control.watch_child(proc) if control else nullcontext()):
             for line in lines:
                 line = redact(line, key)
                 print(line, end="", flush=True)
                 log.write(line)
-            rc = runtime.wait_for_exit(proc)
+            rc = runtime.wait_for_exit(proc, cancel_requested=cancel_requested)
         log.write(f"[{now_iso()}] exit={rc}\n")
         log.flush()
     if rc != 0:
@@ -929,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n[Preflight: NDLOCR phase]")
     notify_phase("checking")
-    if sys.platform == "win32":
+    if sys.platform == "win32" and RUN_CONTROL.get() is None:
         runtime.check_japanese_font()
         print("[OK] 日本語フォントを確認しました。")
     pf = system_preflight(engine_root, pipeline_dir)
@@ -940,13 +942,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         ocr_args = ["--output", str(output_dir), "--device", "cuda", "--require-cuda", "--check-device"]
         command = runtime.cuda_ocr_command(pf["python"], pf["ocr"], ocr_args)
-        if control := RUN_CONTROL.get():
-            run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
-        elif sys.platform == "win32":
+        control = RUN_CONTROL.get()
+        if sys.platform == "win32":
             with ExitStack() as locks:
                 for directory in sorted({work_dir, output_dir}):
                     lock_directory(directory, locks)
-                run_logged(command, work_dir / "cuda-check.log", cuda_env(), cwd=engine_root)
+                log = control.check_log if control else work_dir / "cuda-check.log"
+                run_logged(command, log, cuda_env(), cwd=engine_root)
+        elif control:
+            run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
         else:
             runtime.run_checked(command, cwd=engine_root, env=cuda_env())
         print("[OK] Dependencies, weights and all four CUDA model sessions verified")

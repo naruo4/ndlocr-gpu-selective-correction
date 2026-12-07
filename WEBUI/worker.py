@@ -109,11 +109,14 @@ class RunControl:
     @contextlib.contextmanager
     def watch_child(self, proc):
         # Stage 3 commits several verified files. Let that stage finish as a unit.
-        if self.state["status"] == "stage3":
+        if self.state["status"] == "stage3" or sys.platform == "win32":
             yield
             return
-        with runtime.watch_process_group(proc, self.cancel.exists):
+        with runtime.watch_process_group(proc, self.child_cancel_requested):
             yield
+
+    def child_cancel_requested(self):
+        return self.state["status"] != "stage3" and self.cancel.exists()
 
 
 def run(directory, lock_token):

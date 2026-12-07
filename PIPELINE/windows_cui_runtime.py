@@ -1,21 +1,34 @@
-"""Windows file locking, process lifetime and font checks for the CUI."""
+"""Windows file locking, process lifetime and font checks."""
 
 from contextlib import contextmanager, suppress
 import ctypes
 from ctypes import wintypes
 import errno
+import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import signal
 import subprocess
 import sys
 import threading
+import time
 
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
 SHIFTJIS_CHARSET = 128
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_ALL = 0x7
+OPEN_EXISTING = 3
+OPEN_ALWAYS = 4
+FILE_ATTRIBUTE_NORMAL = 0x80
+ERROR_SHARING_VIOLATION = 32
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+DETACHED_PROCESS = 0x8
+CREATE_NO_WINDOW = 0x08000000
+HANDLE_INHERITANCE_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -81,7 +94,7 @@ def win_function(dll, name, result, *arguments):
 
 @contextmanager
 def process_job():
-    """Keep the kill-on-close Job handle in the CUI parent only."""
+    """Keep the kill-on-close Job handle in the process supervising its child."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     create = win_function(kernel, "CreateJobObjectW", wintypes.HANDLE, ctypes.c_void_p, wintypes.LPCWSTR)
     close = win_function(kernel, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
@@ -114,10 +127,145 @@ def process_job():
         close(job)
 
 
-def stream_lines(messages):
-    # Wait in bounded intervals so the main thread can receive Ctrl+C when the
-    # child is silent and the Windows pipe reader is blocked in ReadFile.
+def open_file_handle(path, access, sharing, disposition):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = win_function(kernel, "CreateFileW", wintypes.HANDLE, wintypes.LPCWSTR,
+                          wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    handle = create(str(path), access, sharing, None, disposition, FILE_ATTRIBUTE_NORMAL, None)
+    if handle == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def close_handle(handle):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_function(kernel, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)(handle)
+
+
+@contextmanager
+def try_worker_lock(path):
+    # Unlike a Windows byte-range lock, the exclusive sharing mode continues
+    # to protect this file across inherited copies of the same open handle.
+    try:
+        handle = open_file_handle(path, GENERIC_READ | GENERIC_WRITE, 0, OPEN_ALWAYS)
+    except OSError as error:
+        if getattr(error, "winerror", None) != ERROR_SHARING_VIOLATION:
+            raise
+        yield None
+    else:
+        try:
+            yield handle
+        finally:
+            close_handle(handle)
+
+
+def open_shared_read(path, *, encoding):
+    import msvcrt
+
+    handle = open_file_handle(path, GENERIC_READ, FILE_SHARE_ALL, OPEN_EXISTING)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except (OSError, ValueError, OverflowError):
+        close_handle(handle)
+        raise
+    try:
+        return os.fdopen(fd, "r", encoding=encoding)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def replace_with_retry(source, target):
+    # Windows can briefly deny replacement while a reader or scanner has
+    # the old metadata open. Preserve the original if the conflict persists.
+    for attempt in range(6):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in {5, ERROR_SHARING_VIOLATION, 33} or attempt == 5:
+                raise
+            time.sleep(0.05)
+
+
+def popen(command, *, lock_token=None, env=None, **kwargs):
+    # Windows venv's python.exe launches another process. Bypass the redirector
+    # so Job assignment applies to the interpreter itself before the gate opens.
+    # Preserve the venv using the same mechanism as CPython multiprocessing.
+    if (os.path.normcase(command[0]) == os.path.normcase(sys.executable)
+            and os.path.normcase(sys.executable) != os.path.normcase(sys._base_executable)):
+        command = [sys._base_executable, *command[1:]]
+        env = {**(os.environ if env is None else env), "__PYVENV_LAUNCHER__": sys.executable}
+    if env is not None:
+        kwargs["env"] = env
+
+    if lock_token is None:
+        return subprocess.Popen(command, **kwargs)
+
+    # Only explicitly listed native handles are passed to the child.
+    with HANDLE_INHERITANCE_LOCK:
+        original = os.get_handle_inheritable(lock_token)
+        os.set_handle_inheritable(lock_token, True)
+        try:
+            startup = subprocess.STARTUPINFO()
+            startup.lpAttributeList = {"handle_list": [lock_token]}
+            return subprocess.Popen(command, startupinfo=startup, close_fds=True, **kwargs)
+        finally:
+            os.set_handle_inheritable(lock_token, original)
+
+
+def utf8_environment(env, encoding="utf-8"):
+    return {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": encoding, "PYTHONUNBUFFERED": "1"}
+
+
+def start_worker(command, *, cwd, env, log, lock_token):
+    # The supervisor survives HTTP server shutdown. It owns the worker's
+    # Job Object and keeps the GPU lock until the worker tree is gone.
+    supervisor = [sys.executable, "-B", str(Path(__file__).resolve()), "worker",
+                  str(lock_token), *command, str(lock_token)]
+    return popen(supervisor, lock_token=lock_token, cwd=cwd, env=utf8_environment(env),
+                 creationflags=DETACHED_PROCESS, stdin=subprocess.DEVNULL,
+                 stdout=log, stderr=subprocess.STDOUT)
+
+
+@contextmanager
+def managed_process(command, *, lock_token=None, **kwargs):
+    proc = None
+    assigned = False
+    handle_arg = str(lock_token) if lock_token is not None else "-"
+    gate = [sys.executable, "-B", str(Path(__file__).resolve()), "stage", handle_arg, *command]
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP
+    if lock_token is not None:
+        flags |= CREATE_NO_WINDOW
+    try:
+        with process_job() as assign:
+            proc = popen(gate, lock_token=lock_token, stdin=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         creationflags=flags, text=True, **kwargs)
+            assign(proc.pid)
+            assigned = True
+            # EOF without this byte prevents startup if assignment fails or
+            # the supervising process exits before the child is contained.
+            proc.stdin.write("1")
+            proc.stdin.close()
+            yield proc
+        # Closing the job terminates any descendants which outlived its leader.
+    finally:
+        if proc is not None:
+            if not assigned and proc.poll() is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            with suppress(BrokenPipeError):
+                proc.stdin.close()
+            proc.wait()
+
+
+def stream_lines(messages, cancel_requested=None):
+    # Wait in bounded intervals so Ctrl+C or a GUI request can be noticed
+    # even while the Windows pipe reader is blocked in ReadFile.
     while True:
+        if cancel_requested and cancel_requested():
+            raise KeyboardInterrupt
         try:
             item = messages.get(timeout=0.2)
         except Empty:
@@ -130,31 +278,19 @@ def stream_lines(messages):
 
 
 @contextmanager
-def logged_process(command, *, cwd, env, encoding, errors):
+def logged_process(command, *, cwd, env, encoding, errors, lock_token=None, cancel_requested=None):
     reader = None
     proc = None
-    assigned = False
-    child_env = {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": encoding, "PYTHONUNBUFFERED": "1"}
     try:
-        with process_job() as assign:
-            proc = subprocess.Popen(
-                [sys.executable, "-B", str(Path(__file__).resolve()), *command],
-                cwd=cwd, env=child_env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding=encoding, errors=errors, bufsize=1,
-            )
-            assign(proc.pid)
-            assigned = True
-            # The child cannot start the stage until it has joined this job.
-            proc.stdin.write("1")
-            proc.stdin.close()
+        with managed_process(command, lock_token=lock_token, cwd=cwd, env=utf8_environment(env, encoding),
+                             stdout=subprocess.PIPE, encoding=encoding, errors=errors, bufsize=1) as proc:
             messages = SimpleQueue()
 
             def read_output():
                 try:
                     for line in proc.stdout:
                         messages.put(line)
-                except OSError as error:
+                except Exception as error:
                     messages.put(error)
                 finally:
                     messages.put(None)
@@ -162,25 +298,21 @@ def logged_process(command, *, cwd, env, encoding, errors):
             reader = threading.Thread(target=read_output)
             reader.start()
             try:
-                yield proc, stream_lines(messages)
+                yield proc, stream_lines(messages, cancel_requested)
             except KeyboardInterrupt:
-                if proc.poll() is None:
-                    with suppress(OSError):
+                if lock_token is None and proc.poll() is None:
+                    try:
                         proc.send_signal(signal.CTRL_BREAK_EVENT)
-                    with suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=5)
+                    except OSError:
+                        pass  # Closing the job also works without a console.
+                    else:
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=5)
                 raise
-        # Closing the job terminates any descendants which outlived its leader.
     finally:
+        if reader is not None:
+            reader.join()
         if proc is not None:
-            if not assigned and proc.poll() is None:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-            with suppress(BrokenPipeError):
-                proc.stdin.close()
-            proc.wait()
-            if reader is not None:
-                reader.join()
             proc.stdout.close()
 
 
@@ -241,11 +373,20 @@ def check_japanese_font():
         raise RuntimeError("日本語フォントが見つかりません。Windows の「日本語補助フォント」を追加してください。")
 
 
+def run_child(mode, handle_arg, *command):
+    lock_token = None if handle_arg == "-" else int(handle_arg)
+    if mode == "worker":
+        with managed_process(command, lock_token=lock_token) as proc:
+            return proc.wait()
+    if mode == "stage" and sys.stdin.read(1) == "1":
+        flags = CREATE_NO_WINDOW if lock_token is not None else 0
+        with popen(command, lock_token=lock_token, stdin=subprocess.DEVNULL, creationflags=flags) as proc:
+            return proc.wait()
+    return 1
+
+
 if __name__ == "__main__":
-    # EOF means the parent exited before assigning the process to its job.
-    if sys.stdin.read(1) != "1":
-        raise SystemExit(1)
     try:
-        raise SystemExit(subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL).returncode)
+        raise SystemExit(run_child(*sys.argv[1:]))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
