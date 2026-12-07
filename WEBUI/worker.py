@@ -152,5 +152,8 @@ def run(directory, lock_token):
 
 if __name__ == "__main__":
     lock_token = runtime.inherited_lock_token(sys.argv[2])
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding=runtime.LOG_ENCODING, errors="backslashreplace")
     sys.stdout = PipelineConsole(sys.stdout)
     run(Path(sys.argv[1]), lock_token)

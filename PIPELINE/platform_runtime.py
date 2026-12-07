@@ -272,10 +272,19 @@ def watch_process_group(proc, cancel_requested):
 
 
 def run_checked(command, *, cwd=None, env=None):
-    subprocess.run(command, cwd=cwd, env=env, check=True)
+    if sys.platform == "win32":
+        from windows_cui_runtime import run_checked as windows_checked
+
+        windows_checked(command, cwd=cwd, env=env)
+    else:
+        subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
 def capture_text(command) -> str:
+    if sys.platform == "win32":
+        from windows_cui_runtime import run_checked as windows_checked
+
+        return windows_checked(command, capture=True)
     return subprocess.check_output(command, text=True)
 
 

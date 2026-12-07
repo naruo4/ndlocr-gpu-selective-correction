@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 
+from windows_log import forward_output
+
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 PROCESS_SET_QUOTA = 0x0100
@@ -230,17 +232,18 @@ def start_worker(command, *, cwd, env, log, lock_token):
 
 
 @contextmanager
-def managed_process(command, *, lock_token=None, **kwargs):
+def managed_process(command, *, lock_token=None, forward_worker=False, stderr=subprocess.STDOUT, **kwargs):
     proc = None
     assigned = False
     handle_arg = str(lock_token) if lock_token is not None else "-"
-    gate = [sys.executable, "-B", str(Path(__file__).resolve()), "stage", handle_arg, *command]
+    mode = "worker-entry" if forward_worker else "stage"
+    gate = [sys.executable, "-B", str(Path(__file__).resolve()), mode, handle_arg, *command]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP
     if lock_token is not None:
         flags |= CREATE_NO_WINDOW
     try:
         with process_job() as assign:
-            proc = popen(gate, lock_token=lock_token, stdin=subprocess.PIPE, stderr=subprocess.STDOUT,
+            proc = popen(gate, lock_token=lock_token, stdin=subprocess.PIPE, stderr=stderr,
                          creationflags=flags, text=True, **kwargs)
             assign(proc.pid)
             assigned = True
@@ -275,6 +278,16 @@ def stream_lines(messages, cancel_requested=None):
         if isinstance(item, Exception):
             raise item
         yield item
+
+
+def run_checked(command, *, cwd=None, env=None, capture=False):
+    stdout = subprocess.PIPE if capture else None
+    with managed_process(command, cwd=cwd, env=utf8_environment(os.environ if env is None else env),
+                         stdout=stdout, stderr=None, encoding="utf-8", errors="replace") as proc:
+        output, _ = proc.communicate()
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, command, output=output)
+    return output
 
 
 @contextmanager
@@ -376,16 +389,37 @@ def check_japanese_font():
 def run_child(mode, handle_arg, *command):
     lock_token = None if handle_arg == "-" else int(handle_arg)
     if mode == "worker":
-        with managed_process(command, lock_token=lock_token) as proc:
+        # Python's UTF-8 worker logs go straight to the file so its recorded
+        # byte offsets stay in sync with the bytes visible to the HTTP server.
+        with managed_process(command, lock_token=lock_token, forward_worker=True) as proc:
             return proc.wait()
-    if mode == "stage" and sys.stdin.read(1) == "1":
-        flags = CREATE_NO_WINDOW if lock_token is not None else 0
-        with popen(command, lock_token=lock_token, stdin=subprocess.DEVNULL, creationflags=flags) as proc:
+    if mode not in {"stage", "worker-entry"} or sys.stdin.read(1) != "1":
+        return 1
+    flags = CREATE_NO_WINDOW if lock_token is not None else 0
+    if mode == "worker-entry":
+        with popen(command, lock_token=lock_token, stdin=subprocess.DEVNULL,
+                   creationflags=flags) as proc:
             return proc.wait()
-    return 1
+    # ORT and other native code can bypass PYTHONIOENCODING. Keep raw
+    # stdout/stderr separate and normalize both before forwarding to the worker.
+    proc = popen(command, lock_token=lock_token, stdin=subprocess.DEVNULL, creationflags=flags,
+                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        forward_output(proc, sys.stdout, sys.stderr)
+    except BaseException:
+        if proc.poll() is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+        proc.wait()
+        raise
+    proc.stdout.close()
+    proc.stderr.close()
+    return proc.wait()
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         raise SystemExit(run_child(*sys.argv[1:]))
     except KeyboardInterrupt:
