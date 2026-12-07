@@ -306,11 +306,7 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
     if "CUDAExecutionProvider" not in providers:
         raise RuntimeError(f"CUDAExecutionProviderがありません: {providers}")
 
-    model_defs = runpy.run_path(str(ocr.with_name("model_download.py")))["MODELS"]
-    for name, expected in model_defs.values():
-        model = ocr.parent / "model" / name
-        if not model.is_file() or sha256_file(model) != expected:
-            raise RuntimeError(f"OCRモデルが見つからないか、SHA-256が一致しません: {model}")
+    model_defs = verify_engine_models(ocr)
 
     settings = {name: os.getenv(name, default) for name, default in PROCESSING_DEFAULTS.items()}
     settings["LLM_MODEL"] = settings["LLM_MODEL"].strip() or LLM_MODEL_DEFAULT
@@ -345,6 +341,15 @@ def system_preflight(engine_root: Path, pipeline_dir: Path) -> dict[str, Any]:
         },
     }
     return bind_llm_model(preflight, settings["LLM_MODEL"])
+
+
+def verify_engine_models(ocr: Path) -> dict:
+    model_defs = runpy.run_path(str(ocr.with_name("model_download.py")))["MODELS"]
+    for name, expected in model_defs.values():
+        model = ocr.parent / "model" / name
+        if not model.is_file() or sha256_file(model) != expected:
+            raise RuntimeError(f"OCRモデルが見つからないか、SHA-256が一致しません: {model}")
+    return model_defs
 
 
 def wait_for_lm_handoff(base_url: str, expected: str) -> str:
@@ -442,7 +447,8 @@ def prepare_ndlocr_one(input_pdf: Path, input_hash: str, preflight: dict[str, An
             "--output", str(staging), "--device", "cuda", "--require-cuda",
             "--no-pdf-page-output", "--pdf-dpi", preflight["settings"]["PDF_DPI"],
         ]
-        run_logged(cmd, work_root / "logs/00_ndlocr.log", cuda_env(), cwd=preflight["engine_root"])
+        run_logged(runtime.cuda_ocr_command(cmd), work_root / "logs/00_ndlocr.log", cuda_env(),
+                   cwd=preflight["engine_root"])
         check = verify_ndlocr_outputs(Path(preflight["python"]), input_pdf, staging / ndl_json.name, staging / ndl_text_pdf.name)
         if not check.get("ok") or not (staging / raw_txt.name).is_file():
             raise RuntimeError(f"NDLOCR output validation failed: {check}")
@@ -904,6 +910,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         command = [pf["python"], str(pf["ocr"]), "--output", str(output_dir),
                    "--device", "cuda", "--require-cuda", "--check-device"]
+        command = runtime.cuda_ocr_command(command)
         if control := RUN_CONTROL.get():
             run_logged(command, control.check_log, cuda_env(), cwd=engine_root)
         else:

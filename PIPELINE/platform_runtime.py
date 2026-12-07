@@ -1,17 +1,19 @@
 """Operating-system boundary for the pipeline and Web UI.
 
-Linux and WSL2 share this implementation. Keep lock and process handles here
-so their lifetime and inheritance can be implemented together on another OS.
+Linux and WSL2 share the process and lock implementation. Windows CUDA DLL
+configuration runs only in the dedicated OCR child process.
 """
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import signal
 import site
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -21,6 +23,8 @@ LOG_ERRORS = "replace"
 
 def cuda_env() -> dict[str, str]:
     env = os.environ.copy()
+    if sys.platform == "win32":
+        return env
     # Include every CUDA 12 runtime component required by ORT's CUDA/cuDNN extras.
     # These wheels install shared libraries in separate nvidia/*/lib directories.
     cuda_components = ("cudnn", "cublas", "cuda_nvrtc", "cuda_runtime",
@@ -35,6 +39,100 @@ def cuda_env() -> dict[str, str]:
     if pieces:
         env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(pieces))
     return env
+
+
+def cuda_ocr_command(command: list[str]) -> list[str]:
+    if sys.platform == "win32":
+        return [command[0], str(Path(__file__).resolve()), *command[1:]]
+    return command
+
+
+WINDOWS_CUDA_DLLS = {
+    "cuda_runtime": ("cudart64_12.dll",),
+    "nvjitlink": ("nvJitLink_120_0.dll",),
+    "cuda_nvrtc": ("nvrtc-builtins64_129.dll", "nvrtc64_120_0.dll"),
+    "cublas": ("cublasLt64_12.dll", "cublas64_12.dll"),
+    "cufft": ("cufft64_11.dll",),
+    "curand": ("curand64_10.dll",),
+    "cudnn": (
+        "cudnn_engines_runtime_compiled64_9.dll", "cudnn_engines_precompiled64_9.dll",
+        "cudnn_heuristic64_9.dll", "cudnn_ops64_9.dll", "cudnn_adv64_9.dll",
+        "cudnn_graph64_9.dll", "cudnn64_9.dll",
+    ),
+}
+
+
+def windows_cuda_dlls() -> list[Path]:
+    roots = [Path(path) / "nvidia" for path in site.getsitepackages()]
+    libraries = []
+    missing = []
+    for component, filenames in WINDOWS_CUDA_DLLS.items():
+        for name in filenames:
+            path = next((root / component / "bin" / name for root in roots
+                         if (root / component / "bin" / name).is_file()), None)
+            if path is None:
+                missing.append(f"{component}/bin/{name}")
+            else:
+                libraries.append(path.resolve())
+    if missing:
+        raise RuntimeError(
+            "Missing CUDA 12/cuDNN 9 DLLs in this Python environment: "
+            + ", ".join(missing)
+            + ". Install PIPELINE/requirements-windows.txt in the Windows venv."
+        )
+    return libraries
+
+
+def load_windows_cuda(libraries: list[Path], stack: ExitStack) -> list:
+    import ctypes
+
+    # Native dependencies that call LoadLibrary also need the user DLL directories.
+    # The setting lasts only for the dedicated OCR process.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    load_library_search_default_dirs = 0x00001000
+    if not kernel32.SetDefaultDllDirectories(load_library_search_default_dirs):
+        raise ctypes.WinError(ctypes.get_last_error())
+    for directory in dict.fromkeys(path.parent for path in libraries):
+        stack.enter_context(os.add_dll_directory(str(directory)))
+
+    handles = []
+    for name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"):
+        try:
+            handles.append(ctypes.WinDLL(name))
+        except OSError as error:
+            raise RuntimeError(f"Cannot load {name}. Install the Microsoft Visual C++ v14 x64 Redistributable: {error}") from error
+
+    for path in libraries:
+        try:
+            handles.append(ctypes.WinDLL(str(path)))
+        except OSError as error:
+            raise RuntimeError(f"Cannot load CUDA/cuDNN DLL {path}: {error}") from error
+
+    try:
+        import onnxruntime as ort
+    except (ImportError, OSError) as error:
+        raise RuntimeError(f"Cannot import ONNX Runtime GPU in this Windows venv: {error}") from error
+    if (getattr(ort, "cuda_version", "") or "").split(".")[0] != "12":
+        raise RuntimeError("Expected the Windows ONNX Runtime GPU build for CUDA 12.")
+    # ORT can report preload failures without raising. The explicit loads above
+    # and the engine's four actual CUDA sessions are the checks for success.
+    ort.preload_dlls(directory="", msvc=False)
+    return handles
+
+
+def run_windows_cuda_ocr(args: list[str]) -> int:
+    if sys.platform != "win32" or not args:
+        raise RuntimeError("This entry point is for the Windows CUDA OCR child process.")
+    script = Path(args[0]).resolve()
+    with ExitStack() as stack:
+        handles = load_windows_cuda(windows_cuda_dlls(), stack)
+        sys.argv = [str(script), *args[1:]]
+        sys.path.insert(0, str(script.parent))
+        try:
+            runpy.run_path(str(script), run_name="__main__")
+        finally:
+            handles.clear()
+    return 0
 
 
 @contextmanager
@@ -161,3 +259,11 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         with suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(run_windows_cuda_ocr(sys.argv[1:]))
+    except (OSError, RuntimeError) as error:
+        print(f"Windows CUDA OCR failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
