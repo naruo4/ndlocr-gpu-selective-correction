@@ -53,15 +53,17 @@ bash PIPELINE/run_ndlocr_pipeline.sh "$HOME/検証.pdf" --work-dir OUTPUT/step6-
 
 配布用の ZIP は [STEP 5 のビルダー](windows-native-step5.md#ビルド担当者向け) で、Microsoft の再配布条件を満たす x64 CRT を指定して作成する。今回の候補は Microsoft 公式ランタイム x64 14.52.37029 を使う。CRT DLL、Python、CUDA／cuDNN、4モデル、PDFium、フォント、上流の帰属と関連ライセンスを照合する。著作物・保存応答を含むテスト素材や作業データは配布対象に含めない。公開担当者は Microsoft、NVIDIA、および同梱モデルの再配布条件を確認する。[Microsoft の再配布条件](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files) · [第三者のライセンス](../THIRD_PARTY_NOTICES.md)
 
-正式リリースの承認後、GitHub Releases の添付ファイルとして `NDLOCR-Windows-x64.zip` と `SHA256SUMS.txt` を登録する。公開前に認証済みの下書きで往復確認する場合も、配布権限を持つ担当者の承認後に実施する。GitHub の制限は1ファイル **2 GiB 未満**。Release Assets API が返す `size`、`digest` を手元の記録と照合し、実際に取得した ZIP のサイズと SHA-256 も別途照合する。[GitHub のサイズ上限](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) · [Release Assets API](https://docs.github.com/en/rest/releases/assets)
+正式リリースの承認後、GitHub Releases に `NDLOCR-Windows-x64.zip`、`OpenCV-FFmpeg-source.zip`、`SHA256SUMS.txt` を添付する。公開前に認証済みの下書きで往復確認する場合も、配布権限を持つ担当者の承認後に実施する。GitHub の制限は1ファイル **2 GiB 未満**。Release Assets API が返す `size`、`digest` を手元の記録と照合し、実際に取得した ZIP のサイズと SHA-256 も別途照合する。[GitHub のサイズ上限](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) · [Release Assets API](https://docs.github.com/en/rest/releases/assets)
 
 ```bash
 repo=naruo4/ndlocr-gpu-selective-correction
 tag='承認済みタグ'
 gh api "repos/$repo/releases/tags/$tag" --jq '.assets[] | [.name, .size, .digest] | @tsv'
 mkdir -p downloaded-release
-gh release download "$tag" --repo "$repo" --pattern NDLOCR-Windows-x64.zip --pattern SHA256SUMS.txt --dir downloaded-release
+gh release download "$tag" --repo "$repo" --pattern NDLOCR-Windows-x64.zip --pattern OpenCV-FFmpeg-source.zip --pattern SHA256SUMS.txt --dir downloaded-release
 (cd downloaded-release && sha256sum -c SHA256SUMS.txt)
 ```
+
+OpenCV wheel の `opencv_videoio_ffmpeg4140_64.dll` は、OpenCV 4.14.0 が固定する上流 DLL と SHA-256 が一致した。対応ソース ZIP は下記コミットのアーカイブで、FFmpeg、依存ソース、OpenCV 側ラッパーおよびビルドスクリプトを含む。[OpenCV の DLL 固定情報](https://github.com/opencv/opencv/blob/4.14.0/3rdparty/ffmpeg/ffmpeg.cmake) · [対応ソース](https://github.com/opencv/opencv_3rdparty/tree/33d5aa904ed04725cedd042394227520e49db453)
 
 ローカル候補で ZIP のサイズとハッシュを検証する。GitHub 上の実ダウンロード照合はリリース素材のアップロード後に実施する。
